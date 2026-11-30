@@ -42,6 +42,10 @@ impl SaveConfig {
 /// older versions never fail a read; Option/empty fields are skipped on
 /// serialize so recordings keep a minimal on-disk shape (readers treat
 /// missing and null identically).
+///
+/// Missing-field leniency is only half the story — a field whose *value*
+/// is invalid (unknown language code, malformed segment list) is a
+/// separate concern handled by [`load_metadata_lenient`], not here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct RecordingMetadata {
@@ -75,6 +79,50 @@ pub(crate) struct RecordingMetadata {
 pub(crate) fn load_metadata(path: &std::path::Path) -> Result<RecordingMetadata, AppError> {
     let content = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&content)?)
+}
+
+/// Load a recording's metadata with **value-level** tolerance on top of
+/// [`load_metadata`]'s missing-field leniency: a field whose value does
+/// not fit the type the schema declares for it is dropped (falling back
+/// to the struct default) instead of failing the whole read. Corrupt
+/// JSON and non-object payloads still fail.
+///
+/// Rationale: the transcribe window must be able to open a recording
+/// written by an older app version. A single unexpected value — an
+/// unknown language code, a malformed segment list — must not hide the
+/// whole recording from the UI. Use this for read-only display paths;
+/// use [`load_metadata`] for read-modify-write, where silently dropping
+/// a field would lose data on the next save.
+pub(crate) fn load_metadata_lenient(path: &std::path::Path) -> Result<RecordingMetadata, AppError> {
+    let content = fs::read_to_string(path)?;
+    let mut value: serde_json::Value = serde_json::from_str(&content)?;
+    drop_unusable_fields(&mut value);
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Remove the fields whose value does not deserialize into the type
+/// [`RecordingMetadata`] declares for them.
+///
+/// The probe uses the struct itself as the authority — no field list is
+/// duplicated here: a single-field object deserializes cleanly only when
+/// that field's value fits its declared type, because every other field
+/// is defaulted. A field that fails its probe is removed from the object,
+/// so the struct default applies.
+fn drop_unusable_fields(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let keys: Vec<String> = object.keys().cloned().collect();
+    for key in keys {
+        let Some(field_value) = object.get(&key).cloned() else {
+            continue;
+        };
+        let mut probe = serde_json::Map::new();
+        probe.insert(key.clone(), field_value);
+        if serde_json::from_value::<RecordingMetadata>(serde_json::Value::Object(probe)).is_err() {
+            object.remove(&key);
+        }
+    }
 }
 
 /// Write metadata atomically (temp file + rename). Windows rename 在目标被

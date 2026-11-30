@@ -11,7 +11,8 @@
 use crate::commands::delivery_controller::{InjectError, WIN32_FOCUS_OPS};
 use crate::commands::pipeline_state::PipelineState;
 use crate::config::WhisperModel;
-use crate::error::CommandError;
+use crate::data_saving::RecordingMetadata;
+use crate::error::{AppError, CommandError};
 use crate::llm::correction::CorrectionOutcome;
 use crate::recording_name::resolve_recording;
 use crate::speech::Segment;
@@ -210,10 +211,8 @@ pub fn get_recording_segments(
 ) -> Result<RecordingSegments, CommandError> {
     let base = recordings_base_dir(&ps)?;
     let json_path = resolve_recording(&base, &filename)?.json;
-    let content = std::fs::read_to_string(&json_path)
-        .map_err(|e| CommandError::io(e, "failed to read recording metadata"))?;
-    let metadata: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| CommandError::io(e, "failed to parse recording metadata"))?;
+    let metadata =
+        crate::data_saving::load_metadata_lenient(&json_path).map_err(metadata_load_error)?;
     Ok(segments_from_metadata(&metadata))
 }
 
@@ -644,31 +643,33 @@ fn read_wav_samples(path: &Path) -> Result<(Vec<f32>, u32), CommandError> {
 
 /// Lenient metadata → RecordingSegments mapping: missing fields get
 /// defaults (classic recordings lack segments/status/dropped_blocks).
-fn segments_from_metadata(metadata: &serde_json::Value) -> RecordingSegments {
-    let segments: Vec<Segment> = metadata
-        .get("segments")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+/// The metadata itself is read by the data layer
+/// (`data_saving::load_metadata_lenient`), which tolerates field values
+/// that do not fit the schema.
+fn segments_from_metadata(metadata: &RecordingMetadata) -> RecordingSegments {
     let duration_ms = metadata
-        .get("duration_seconds")
-        .and_then(|v| v.as_f64())
+        .duration_seconds
         .map(|s| (s * 1000.0).round().min(u32::MAX as f64) as u32)
         .unwrap_or(0);
-    let transcription_status = metadata
-        .get("transcription_status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("pending")
-        .to_string();
-    let dropped_blocks = metadata
-        .get("dropped_blocks")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
     RecordingSegments {
-        segments,
+        segments: metadata.segments.clone(),
         duration_ms,
-        transcription_status,
-        dropped_blocks,
+        transcription_status: metadata
+            .transcription_status
+            .clone()
+            .unwrap_or_else(|| "pending".to_string()),
+        dropped_blocks: metadata.dropped_blocks,
+    }
+}
+
+/// Map a metadata load failure to the user-facing context that keeps the
+/// two failure modes apart: an I/O failure is a read problem, a JSON
+/// failure is a parse problem.
+fn metadata_load_error(e: AppError) -> CommandError {
+    match e {
+        AppError::Io(e) => CommandError::io(e, "failed to read recording metadata"),
+        AppError::Json(e) => CommandError::io(e, "failed to parse recording metadata"),
+        other => CommandError::io(other, "failed to read recording metadata"),
     }
 }
 
@@ -1409,10 +1410,11 @@ mod tests {
 
     #[test]
     fn test_segments_from_metadata_defaults_for_classic() {
-        let metadata = serde_json::json!({
-            "duration_seconds": 2.5,
-            "transcription": "你好",
-        });
+        let metadata = RecordingMetadata {
+            duration_seconds: Some(2.5),
+            transcription: Some("你好".to_string()),
+            ..Default::default()
+        };
         let out = segments_from_metadata(&metadata);
         assert!(out.segments.is_empty());
         assert_eq!(out.duration_ms, 2500);
@@ -1422,17 +1424,60 @@ mod tests {
 
     #[test]
     fn test_segments_from_metadata_full() {
-        let metadata = serde_json::json!({
-            "duration_seconds": 1.0,
-            "segments": [{"text": "你好", "start_ms": 0, "end_ms": 1000}],
-            "transcription_status": "done",
-            "dropped_blocks": 3,
-        });
+        let metadata = RecordingMetadata {
+            duration_seconds: Some(1.0),
+            segments: vec![Segment {
+                text: "你好".to_string(),
+                start_ms: 0,
+                end_ms: 1000,
+            }],
+            transcription_status: Some("done".to_string()),
+            dropped_blocks: 3,
+            ..Default::default()
+        };
         let out = segments_from_metadata(&metadata);
         assert_eq!(out.segments.len(), 1);
         assert_eq!(out.segments[0].text, "你好");
         assert_eq!(out.transcription_status, "done");
         assert_eq!(out.dropped_blocks, 3);
+    }
+
+    // --- lenient metadata reads ---
+
+    /// Map raw metadata JSON to the payload the transcribe window shows,
+    /// through the production data-layer read path.
+    fn read_segments(json_text: &str) -> Result<RecordingSegments, String> {
+        let dir = temp_dir("lenient-metadata");
+        let path = dir.join("meta.json");
+        let result = std::fs::write(&path, json_text)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                crate::data_saving::load_metadata_lenient(&path)
+                    .map_err(|e| e.to_string())
+                    .map(|metadata| segments_from_metadata(&metadata))
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn segments_from_metadata_lenient_defaults() {
+        // Classic recording: no segments / status / dropped_blocks.
+        let out = read_segments(r#"{"duration_seconds": 2.5}"#).unwrap();
+        assert!(out.segments.is_empty());
+        assert_eq!(out.duration_ms, 2500);
+        assert_eq!(out.transcription_status, "pending");
+        assert_eq!(out.dropped_blocks, 0);
+
+        // A malformed segment list must not fail the whole read.
+        let out = read_segments(r#"{"segments": "not-a-list"}"#).unwrap();
+        assert!(out.segments.is_empty());
+
+        // An unknown language must not fail the whole read.
+        assert!(read_segments(r#"{"language": "xx"}"#).is_ok());
+
+        // Corrupt JSON still fails.
+        assert!(read_segments("{not json").is_err());
     }
 
     // --- path traversal ---
