@@ -3,7 +3,7 @@ use tracing::{info, warn};
 
 use tauri::Runtime;
 use tauri::{
-    App, AppHandle, Emitter, Manager, WebviewUrl,
+    App, AppHandle, Manager, WebviewUrl,
     image::Image,
     menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -166,8 +166,6 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn std::error::Er
                         crate::commands::record_only_session::RecordOnlySession::recover(&ps);
                     }
                 }
-                // Emit event
-                let _ = app.emit("tray-reset", ());
                 // Update tooltip
                 if let Some(tray) = app.tray_by_id(TRAY_ID) {
                     let _ = tray.set_tooltip(Some("语文兔 - 就绪"));

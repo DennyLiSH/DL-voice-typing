@@ -635,8 +635,8 @@ impl PipelineState {
     // a blocking exposure — accepted, see the watchdog comment.
     //
     // The recipe deliberately does NOT emit events and does NOT set the
-    // tray tooltip — those are caller-facing signals (tray-reset vs
-    // watchdog-reset event names) and stay at the call site. The recipe
+    // tray tooltip — those are caller-facing signals (the tray tooltip
+    // texts) and stay at the call site. The recipe
     // only owns resource cleanup.
     // --------------------------------------------------------------------
     fn recover_to_idle_resources(&self) {
@@ -1031,7 +1031,6 @@ mod sm_verb_tests {
         fn set_review_text(&self, _text: &str) -> bool {
             false
         }
-        fn emit_review_final_text(&self, _text: &str) {}
         fn restore_foreground_hwnd(&self, _hwnd: isize) {}
         fn show_floating_corner(&self) -> bool {
             false
@@ -1404,7 +1403,7 @@ mod sm_verb_tests {
         //
         // 2026-11-13 (architecture review round 6, batch P1): +2 full-reset
         // recipe verbs (recover_to_idle / try_recover_to_idle) — the
-        // watchdog / tray-reset / delivery-failure paths converge on ONE
+        // watchdog / tray reset / delivery-failure paths converge on ONE
         // "everything back to Idle" sweep owned by the state instead of
         // three scattered orchestrations. Real count 48 → 50.
         //
@@ -1731,11 +1730,11 @@ mod sm_verb_tests {
     // tray reset arm routes here (tray.rs "reset" arm) — BehaviorChange 2026-11-13: clipboard restore now was_saved-gated; shown_on_press/cancel_token now cleared (raw arm lacked both)
     //
     // The tray menu closure is a Tauri handler and not unit-testable; its
-    // managed path is exactly `ps.recover_to_idle()`, so the tray-reset
+    // managed path is exactly `ps.recover_to_idle()`, so the tray reset
     // contract is pinned at PS level. The raw-arm fallback in tray.rs is
     // the pre-manage bootstrap path (menu events only fire after setup,
-    // when PipelineState is already managed). Emit("tray-reset") + tooltip
-    // stay at the tray call site — the recipe is emit-free by design.
+    // when PipelineState is already managed). The tooltip stays at the
+    // tray call site — the recipe is emit-free by design.
     #[test]
     fn tray_reset_contract_recover_to_idle_gated_restore_and_drains() {
         // Positive polarity: was_saved=true → restore ran, token drained

@@ -19,8 +19,6 @@ pub trait WindowController: Send + Sync {
     /// DOM knowledge lives inside this seam, not at callers.
     /// Returns `true` if the window was found.
     fn set_review_text(&self, text: &str) -> bool;
-    /// Emit a review-final-text event.
-    fn emit_review_final_text(&self, text: &str);
     /// Restore focus to the saved foreground window handle.
     fn restore_foreground_hwnd(&self, hwnd: isize);
     /// Show the floating indicator pinned to the primary monitor's work-area
@@ -119,10 +117,6 @@ impl WindowController for TauriWindowController {
         }
     }
 
-    fn emit_review_final_text(&self, text: &str) {
-        let _ = self.app.emit("review-final-text", text);
-    }
-
     fn restore_foreground_hwnd(&self, hwnd: isize) {
         crate::win32::restore_foreground_hwnd(hwnd);
     }
@@ -172,7 +166,6 @@ impl WindowController for NoopWindowController {
     fn set_review_text(&self, _text: &str) -> bool {
         true
     }
-    fn emit_review_final_text(&self, _text: &str) {}
     fn restore_foreground_hwnd(&self, _hwnd: isize) {}
     fn show_floating_corner(&self) -> bool {
         true

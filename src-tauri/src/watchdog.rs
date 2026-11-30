@@ -12,8 +12,8 @@ use tracing::{error, info, warn};
 /// the full-reset recipe verb `PipelineState::try_recover_to_idle()` (resource
 /// drains → non-blocking sm reset → overlay hides), while the caller-facing
 /// signals stay HERE at the call site (the recipe deliberately owns no events
-/// or tooltip): `watchdog-reset` via the PipelineState emitter, tray tooltip
-/// via the PipelineState window controller. `tick`'s state read is
+/// or tooltip): the tray tooltip via the PipelineState window controller.
+/// `tick`'s state read is
 /// non-blocking (`try_sm_state`) — a contended lock skips the check
 /// (2026-05-13 decision), so the periodic check never blocks. The
 /// forced-reset path retains an accepted blocking exposure: the recipe's
@@ -132,10 +132,7 @@ impl Watchdog {
             error!("Watchdog: state machine lock may be deadlocked!");
         }
         // Caller-facing signals stay at the call site (the recipe owns only
-        // resource cleanup): reset event for the frontend + tray tooltip.
-        self.ps
-            .emitter()
-            .emit("watchdog-reset", serde_json::Value::Null);
+        // resource cleanup): the tray tooltip.
         self.ps
             .window_controller()
             .set_tray_tooltip("语文兔 - 已自动恢复");
@@ -176,7 +173,6 @@ mod tests {
         fn set_review_text(&self, _text: &str) -> bool {
             false
         }
-        fn emit_review_final_text(&self, _text: &str) {}
         fn restore_foreground_hwnd(&self, _hwnd: isize) {}
         fn show_floating_corner(&self) -> bool {
             false
@@ -262,13 +258,23 @@ mod tests {
         assert!(ps.sm_start_recording());
         let t0 = Instant::now();
         wd.tick(t0); // sets last_non_idle_at
+        // Positive control: prove the mock emitter captures ps.emitter()
+        // emissions in this fixture — the is_empty assertion after the
+        // tick is only meaningful with a live capture channel.
+        ps.emitter().emit("perf-metrics", serde_json::Value::Null);
+        assert_eq!(
+            emitter.take_events().len(),
+            1,
+            "emitter capture channel must be live"
+        );
         // Advance past stuck threshold (30s).
         let t1 = t0 + Duration::from_secs(31);
         wd.tick(t1);
         // Recovery routed through PipelineState: overlay hides recorded by
         // the mock WindowController (floating + the unconditional review
-        // hide), tooltip text stays at the watchdog call site, and the
-        // reset event goes out through the PipelineState emitter.
+        // hide); tooltip text stays at the watchdog call site — the reset
+        // path itself emits nothing, and the capture channel was proven
+        // live above.
         let calls = calls.lock().unwrap();
         assert!(calls.contains(&"hide_floating".to_string()));
         assert!(calls.contains(&"hide_review".to_string()));
@@ -276,8 +282,8 @@ mod tests {
         drop(calls);
         let events = emitter.take_events();
         assert!(
-            events.iter().any(|(name, _)| name == "watchdog-reset"),
-            "expected watchdog-reset event, got {events:?}"
+            events.is_empty(),
+            "the reset recipe must not emit any events, got {events:?}"
         );
         // State machine back to Idle; stuck timer cleared after force reset.
         assert_eq!(ps.sm_state(), Some(StateTag::Idle));

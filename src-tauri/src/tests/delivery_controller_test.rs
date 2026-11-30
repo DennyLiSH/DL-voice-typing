@@ -381,11 +381,6 @@ impl WindowController for CallRecordingWindowController {
         }
         true
     }
-    fn emit_review_final_text(&self, _text: &str) {
-        if let Some(mut c) = crate::util::lock_mutex(&self.calls, "rw_controller") {
-            c.push("emit_review_final_text".into());
-        }
-    }
     fn restore_foreground_hwnd(&self, _hwnd: isize) {
         if let Some(mut c) = crate::util::lock_mutex(&self.calls, "rw_controller") {
             c.push("restore_foreground".into());
@@ -416,7 +411,6 @@ impl WindowController for HiddenReviewWindowController {
     fn set_review_text(&self, _text: &str) -> bool {
         true
     }
-    fn emit_review_final_text(&self, _text: &str) {}
     fn restore_foreground_hwnd(&self, _hwnd: isize) {}
     fn show_floating_corner(&self) -> bool {
         true
@@ -468,7 +462,6 @@ impl WindowController for RecordingWindowController {
     fn set_review_text(&self, _text: &str) -> bool {
         true
     }
-    fn emit_review_final_text(&self, _text: &str) {}
     fn restore_foreground_hwnd(&self, hwnd: isize) {
         self.record("restore_foreground_hwnd", Some(hwnd));
     }

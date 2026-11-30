@@ -34,9 +34,8 @@
  *
  * The table is the union of the events the frontend listens to and the
  * events the backend emits — a registry of the namespace, not just of
- * the listeners. The five entries the frontend never subscribes to
- * (`llmComplete`, `perfMetrics`, `reviewFinalText`, `trayReset`,
- * `watchdogReset`) are still part of the contract: the registry pins
+ * the listeners. The one entry the frontend never subscribes to
+ * (`perfMetrics`) is still part of the contract: the registry pins
  * both sides against the Rust source.
  */
 export const EVENTS = {
@@ -45,7 +44,6 @@ export const EVENTS = {
     hotkeyError: 'hotkey-error',
     injectionComplete: 'injection-complete',
     injectionError: 'injection-error',
-    llmComplete: 'llm-complete',
     llmError: 'llm-error',
     llmRefining: 'llm-refining',
     modelLoaded: 'model-loaded',
@@ -57,7 +55,6 @@ export const EVENTS = {
     recordOnlyFinished: 'record-only-finished',
     recordOnlyStarted: 'record-only-started',
     recordingStart: 'recording-start',
-    reviewFinalText: 'review-final-text',
     reviewShow: 'review-show',
     speechError: 'speech-error',
     transcriptionCancelled: 'transcription-cancelled',
@@ -66,8 +63,6 @@ export const EVENTS = {
     transcriptionError: 'transcription-error',
     transcriptionPartial: 'transcription-partial',
     transcriptionProgress: 'transcription-progress',
-    trayReset: 'tray-reset',
-    watchdogReset: 'watchdog-reset',
 };
 
 /**

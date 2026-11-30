@@ -639,7 +639,6 @@ mod tests {
         fn set_review_text(&self, _text: &str) -> bool {
             true
         }
-        fn emit_review_final_text(&self, _text: &str) {}
         fn restore_foreground_hwnd(&self, _hwnd: isize) {}
         fn show_floating_corner(&self) -> bool {
             self.record("show_floating_corner", None);

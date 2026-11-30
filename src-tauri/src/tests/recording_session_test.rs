@@ -133,7 +133,6 @@ impl crate::commands::window_controller::WindowController for CallLogWindowContr
     fn set_review_text(&self, _text: &str) -> bool {
         true
     }
-    fn emit_review_final_text(&self, _text: &str) {}
     fn restore_foreground_hwnd(&self, _hwnd: isize) {}
     fn show_floating_corner(&self) -> bool {
         self.calls.lock().unwrap().push("show_floating_corner");
@@ -349,7 +348,10 @@ async fn run_pipeline_llm_corrects_then_injects() {
     assert_eq!(rig.sm.lock().unwrap().state(), StateTag::Idle);
     let names = event_names(&rig.emitter);
     assert!(names.contains(&"llm-refining".to_string()));
-    assert!(names.contains(&"llm-complete".to_string()));
+    assert!(
+        !names.contains(&"llm-error".to_string()),
+        "successful correction must not emit llm-error"
+    );
     assert!(names.contains(&"injection-complete".to_string()));
 }
 
@@ -381,8 +383,8 @@ async fn run_pipeline_llm_failure_falls_back_to_raw_and_emits_summary() {
     let names: Vec<String> = events.iter().map(|(n, _)| n.clone()).collect();
     assert!(names.contains(&"llm-refining".to_string()));
     assert!(
-        !names.contains(&"llm-complete".to_string()),
-        "failed correction must not emit llm-complete"
+        names.contains(&"llm-error".to_string()),
+        "failed correction must emit llm-error"
     );
     // Payload is the fixed Chinese summary as a bare JSON string — not the
     // English technical detail, not an object.

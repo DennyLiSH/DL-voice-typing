@@ -713,8 +713,7 @@ async fn transcribe_and_save(
 /// The corrector resolution + correction + fallback all live in
 /// `llm::correction` (shared with the transcribe window) — this function
 /// owns only the classic-specific parts: the state transition, the perf
-/// measurement and the `llm-refining` / `llm-complete` / `llm-error`
-/// events.
+/// measurement and the `llm-refining` / `llm-error` events.
 async fn resolve_llm_text(
     ps: &PipelineState,
     policy: &SessionPolicy,
@@ -744,12 +743,7 @@ async fn resolve_llm_text(
 
     perf.llm_correction_ms = Some(t_llm.finish_ms());
 
-    if outcome.used_llm {
-        ps.emitter().emit(
-            "llm-complete",
-            serde_json::to_value(&outcome.text).unwrap_or_default(),
-        );
-    } else {
+    if !outcome.used_llm {
         ps.emitter().emit(
             "llm-error",
             serde_json::to_value(crate::llm::correction::LLM_FALLBACK_USER_MSG).unwrap_or_default(),

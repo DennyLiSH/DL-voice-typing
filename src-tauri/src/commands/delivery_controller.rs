@@ -333,12 +333,6 @@ impl DeliveryController {
                 warn!("show_review: get_webview_window('review') returned None");
             }
 
-            self.window_controller.emit_review_final_text(&final_text);
-            info!(
-                "show_review: emitted review-final-text OK ({} chars)",
-                final_text.len()
-            );
-
             let review_data = build_review_data(
                 &save_result,
                 &transcription,
