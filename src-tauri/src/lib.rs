@@ -345,7 +345,7 @@ fn spawn_model_loading(
                 "model load failed: {e}. This may be due to missing GPU drivers or a corrupted model file."
             );
             // Surface the failure on the tray via the raw app handle (not PipelineState — managed later per run() doc's "startup topological order" contract block): state access here could panic, and panic=abort kills the whole process.
-            if let Some(tray) = app_handle.tray_by_id("default") {
+            if let Some(tray) = app_handle.tray_by_id(crate::tray::TRAY_ID) {
                 let _ = tray.set_tooltip(Some("语文兔 - 模型加载失败"));
             }
         }
@@ -725,6 +725,36 @@ mod tests {
                 "startup order violated: {a_name} (marker {a_marker:?}, offset {a_off}) must come before \
                  {b_name} (marker {b_marker:?}, offset {b_off}) — see the startup topological order \
                  contract block on run() in lib.rs"
+            );
+        }
+    }
+
+    /// Hazard-pin (Round 7 P3 Task 1): every tray lookup must go through
+    /// the shared `tray::TRAY_ID` constant — a string-literal lookup
+    /// (`tray_by_id("...")`) silently returns None at runtime (the real
+    /// id is `main-tray`, assigned via `TrayIconBuilder::with_id`), which
+    /// is exactly the dead-signal bug this batch fixes: both `"default"`
+    /// lookups made seven tooltip update sites no-op. Scans the
+    /// production region of tray.rs, commands/window_controller.rs and
+    /// lib.rs itself with whole-line comments stripped; the assert needle
+    /// lives inside this test module, which `production_region` cuts
+    /// away, so the guard cannot match itself.
+    #[test]
+    fn tray_lookups_go_through_the_shared_tray_id() {
+        for (name, src) in [
+            ("tray.rs", include_str!("tray.rs")),
+            (
+                "commands/window_controller.rs",
+                include_str!("commands/window_controller.rs"),
+            ),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            let scanned = crate::tests::scrape::strip_line_comments(
+                crate::tests::scrape::production_region(src),
+            );
+            assert!(
+                !scanned.contains("tray_by_id(\""),
+                "{name} must look the tray up via crate::tray::TRAY_ID, not a string literal"
             );
         }
     }

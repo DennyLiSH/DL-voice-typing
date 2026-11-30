@@ -151,7 +151,7 @@ impl WindowController for TauriWindowController {
     }
 
     fn set_tray_tooltip(&self, tooltip: &str) {
-        if let Some(tray) = self.app.tray_by_id("default") {
+        if let Some(tray) = self.app.tray_by_id(crate::tray::TRAY_ID) {
             let _ = tray.set_tooltip(Some(tooltip));
         }
     }

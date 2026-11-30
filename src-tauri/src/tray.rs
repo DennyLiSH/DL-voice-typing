@@ -10,15 +10,20 @@ use tauri::{
     webview::{WebviewWindow, WebviewWindowBuilder},
 };
 
-/// Tray id used by both `TrayIconBuilder::with_id` (when present) and
-/// `tray_by_id` lookups. **Must** be explicitly assigned via
-/// `TrayIconBuilder::with_id` — `TrayIconBuilder::new()` defaults the id
-/// to a global incrementing counter (tray-icon crate, see
-/// `COUNTER.next().to_string()`), so `tray_by_id("main")` /
-/// `tray_by_id("default")` both return None. The pre-P4 tray.rs worked
-/// only by coincidence (the tooltip update was wrapped in `if let Some`,
-/// silently no-op'd). M2-a unified the lookup under one constant.
-const TRAY_ID: &str = "main-tray";
+/// Tray id used by both `TrayIconBuilder::with_id` and every
+/// `tray_by_id` lookup. `TrayIconBuilder::new()` defaults the id to a
+/// global incrementing counter (tray-icon crate, see
+/// `COUNTER.next().to_string()`), so only an id explicitly assigned via
+/// `with_id` can ever be found again — a string-literal lookup would
+/// silently return None (seven tooltip update sites no-op'd that way
+/// before this constant became the single source). This constant is the
+/// single source for all of it: the `with_id` assignment here, the
+/// internal lookups in this file, and the lookups in
+/// `commands/window_controller.rs` and `lib.rs` (background model-load
+/// failure tooltip). The guard test
+/// `tray_lookups_go_through_the_shared_tray_id` in lib.rs pins that no
+/// string-literal tray lookup returns.
+pub(crate) const TRAY_ID: &str = "main-tray";
 
 /// Build the tray menu. `mistouch_undo = Some(batch_id)` prepends the
 /// M2-a 「撤销误触丢弃」item (id carries the batch id; the 5s finalize
