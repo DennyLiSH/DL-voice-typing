@@ -7,14 +7,9 @@
 // listeners map, inject the floating DOM, dynamically import floating.js.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { stubTauri } from './helpers.js';
+import { loadWindowDom, stubTauri } from './helpers.js';
 
 let listeners;
-
-const DOM = `
-  <div id="indicator"></div>
-  <div id="transcript-text"></div>
-`;
 
 async function loadFresh() {
     listeners = {};
@@ -26,7 +21,7 @@ async function loadFresh() {
             }),
         },
     });
-    document.body.innerHTML = DOM;
+    loadWindowDom('floating');
     vi.resetModules();
     await import('../ui/floating.js');
 }

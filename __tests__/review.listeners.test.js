@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { stubTauri } from './helpers.js';
+import { loadWindowDom, stubTauri } from './helpers.js';
 
 let listeners;
 let invokeMock;
@@ -27,13 +27,7 @@ async function loadFresh() {
         core: { invoke: invokeMock },
     });
 
-    document.body.innerHTML = `
-    <div id="container"></div>
-    <textarea id="review-text"></textarea>
-    <button id="btn-confirm"></button>
-    <button id="btn-cancel"></button>
-    <div id="error-msg"></div>
-  `;
+    loadWindowDom('review');
 
     vi.resetModules();
     await import('../ui/review.js');
