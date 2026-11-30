@@ -231,6 +231,13 @@ pub(crate) enum WavReadError {
 /// Error precedence edge: a valid-magic file of 12..20 bytes has no
 /// complete chunk header at all, so `fmt ` cannot be found →
 /// `UnsupportedFormat` (not `TooShort`) — the walk cannot even see one.
+///
+/// Duplicate chunks: the walk keeps the LAST occurrence of a repeated
+/// `fmt ` / `data` id, so a malformed file carrying two `data` chunks is
+/// read from the second one. This deliberately differs from
+/// [`fix_truncated`], which returns at the FIRST `data` chunk it meets —
+/// the two functions answer different questions (read vs. salvage) and
+/// neither of them has a defined verdict for such a file.
 pub(crate) fn read_mono_pcm16_16k(bytes: &[u8]) -> Result<(Vec<f32>, u32), WavReadError> {
     if bytes.len() < 12 {
         return Err(WavReadError::TooShort);
@@ -298,7 +305,11 @@ pub(crate) fn read_mono_pcm16_16k(bytes: &[u8]) -> Result<(Vec<f32>, u32), WavRe
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
         .collect();
-    let duration_ms = (samples.len() as u64 * 1000 / 16_000).min(u32::MAX as u64) as u32;
+    // The reader accepts only TARGET_SAMPLE_RATE, so the duration divisor
+    // is that same constant — a literal here would be a second source of
+    // truth that could drift away from the format check above.
+    let duration_ms =
+        (samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64).min(u32::MAX as u64) as u32;
     Ok((samples, duration_ms))
 }
 

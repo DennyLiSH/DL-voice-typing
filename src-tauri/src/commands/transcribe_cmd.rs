@@ -762,6 +762,12 @@ mod tests {
         let mut bytes = vec![0u8; 44];
         bytes[0..4].copy_from_slice(b"RIFF");
         bytes[8..12].copy_from_slice(b"WAVE");
+        // The chunk id and size must be present: the reader walks the chunk
+        // list, so without them the walk finds no `fmt ` chunk at all and
+        // this fixture would fail for the wrong reason (missing fmt rather
+        // than the sample rate under test).
+        bytes[12..16].copy_from_slice(b"fmt ");
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes()); // fmt body size
         bytes[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
         bytes[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
         bytes[24..28].copy_from_slice(&8_000u32.to_le_bytes()); // wrong rate
@@ -1478,6 +1484,26 @@ mod tests {
 
         // Corrupt JSON still fails.
         assert!(read_segments("{not json").is_err());
+
+        // A syntactically valid but non-object payload is not a metadata
+        // document. A scalar fails the parse (the struct cannot be built
+        // from it), so the command reports an unusable document instead of
+        // silently showing an empty recording.
+        assert!(read_segments("\"not an object\"").is_err());
+
+        // The EMPTY array is the one exception, and it is a serde artifact
+        // rather than a deliberate leniency: `#[serde(default)]` fills the
+        // struct's missing sequence elements from the container default,
+        // so `[]` deserializes into an all-defaults RecordingMetadata and
+        // reads as an empty recording — exactly what the pre-refactor
+        // key-by-key reader produced for it. Pinned here so a future
+        // tightening of the loader changes this test on purpose.
+        let out = match read_segments("[]") {
+            Ok(v) => v,
+            Err(e) => panic!("empty array must still read as an empty recording: {e}"),
+        };
+        assert!(out.segments.is_empty());
+        assert_eq!(out.transcription_status, "pending");
     }
 
     // --- path traversal ---
