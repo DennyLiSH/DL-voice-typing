@@ -22,6 +22,9 @@
         "enabled": true,
         "rules": {
             "preset": "recommended",
+            "correctness": {
+                "noUndeclaredVariables": "error"
+            },
             "style": {
                 "noParameterAssign": "error",
                 "useAsConstAssertion": "error",
