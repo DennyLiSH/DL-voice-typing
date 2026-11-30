@@ -228,16 +228,32 @@ pub(crate) enum WavReadError {
 ///   files); declared >= 16 but fewer bytes present →
 ///   [`WavReadError::TooShort`].
 ///
-/// Error precedence edge: a valid-magic file of 12..20 bytes has no
-/// complete chunk header at all, so `fmt ` cannot be found →
-/// `UnsupportedFormat` (not `TooShort`) — the walk cannot even see one.
+/// Error precedence edge, as a length → error-variant map for a file whose
+/// magic bytes are valid (the walk's own boundary rules decide which
+/// variant fires):
+/// - 12..=19 bytes — no complete chunk header exists yet, so `fmt ` cannot
+///   be found at all → [`WavReadError::UnsupportedFormat`] (NOT `TooShort`:
+///   the walk cannot even see one chunk).
+/// - 20..=35 bytes — the chunk header is visible but the file ends inside
+///   the fmt body → [`WavReadError::TooShort`].
+/// - 36..=43 bytes — the fmt chunk is complete but no data chunk is
+///   reachable → [`WavReadError::MissingDataChunk`].
+/// - 44 bytes and up — the walk reaches the data chunk; a short payload is
+///   then read leniently (min(declared, available)), not an error.
 ///
-/// Duplicate chunks: the walk keeps the LAST occurrence of a repeated
-/// `fmt ` / `data` id, so a malformed file carrying two `data` chunks is
-/// read from the second one. This deliberately differs from
-/// [`fix_truncated`], which returns at the FIRST `data` chunk it meets —
-/// the two functions answer different questions (read vs. salvage) and
-/// neither of them has a defined verdict for such a file.
+/// Duplicate chunks: the walk keeps the FIRST occurrence of a repeated
+/// `fmt ` / `data` id and never overwrites it with a later one. This
+/// matches [`fix_truncated`], which returns at the FIRST `data` chunk it
+/// meets — the two functions now agree on which chunk is "the" data
+/// chunk.
+///
+/// First-wins is also what keeps the walk honest about chunk boundaries: a
+/// `data` chunk whose DECLARED size is smaller than the bytes it actually
+/// carries must not be followed into its own payload. A last-wins walk
+/// would keep advancing past the declared end, read the payload bytes as
+/// a chunk header, and let an incidental "data" / "fmt " literal inside
+/// the audio bytes replace the real chunk — silently yielding an empty
+/// audio buffer, or rejecting a perfectly valid file.
 pub(crate) fn read_mono_pcm16_16k(bytes: &[u8]) -> Result<(Vec<f32>, u32), WavReadError> {
     if bytes.len() < 12 {
         return Err(WavReadError::TooShort);
@@ -255,10 +271,12 @@ pub(crate) fn read_mono_pcm16_16k(bytes: &[u8]) -> Result<(Vec<f32>, u32), WavRe
         let hdr = &bytes[off as usize..(off + 8) as usize];
         let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
         let body = off + 8;
+        // First occurrence wins: `get_or_insert` never replaces a chunk
+        // that was already found (see the doc comment above).
         if &hdr[0..4] == b"fmt " {
-            fmt_body = Some((body, sz));
+            fmt_body.get_or_insert((body, sz));
         } else if &hdr[0..4] == b"data" {
-            data_body = Some((body, sz));
+            data_body.get_or_insert((body, sz));
         }
         // RIFF chunks are word-aligned: an odd body size carries one pad byte.
         off = body.saturating_add(sz).saturating_add(sz & 1);
@@ -697,6 +715,55 @@ mod tests {
         let (samples, _) =
             read_mono_pcm16_16k(&odd_list).expect("odd LIST pad byte must be skipped");
         assert_eq!(samples, expected, "data located after the padded odd chunk");
+    }
+
+    /// A malformed third-party WAV whose `data` chunk DECLARES fewer bytes
+    /// than it actually carries must still be read from the FIRST `data`
+    /// chunk: the walk must not step into the payload and mistake payload
+    /// bytes for another chunk id.
+    ///
+    /// Layout: RIFF/WAVE + a valid 16-byte fmt (PCM mono 16kHz 16-bit) +
+    /// a data chunk whose size field says 4 while 12 bytes follow. The
+    /// payload's bytes 4..8 carry a fake chunk id ("data" or "fmt ") and
+    /// bytes 8..12 a fake size field — with a last-wins walk the payload
+    /// bytes overwrite the real chunk (fake "data" → 0 samples, fake "fmt "
+    /// → the real fmt chunk is lost and the file is rejected).
+    #[test]
+    fn wav_read_uses_the_first_data_chunk() {
+        // Samples 0xFFF0 (-16) and 0x4000 (16384) → -16/32768 and 0.5.
+        let mut payload = vec![0xF0u8, 0xFF, 0x00, 0x40];
+        payload.extend_from_slice(b"data"); // fake chunk id
+        payload.extend_from_slice(&0u32.to_le_bytes()); // fake size field
+        let fake_data_id = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: 4,
+                payload: payload.clone(),
+            },
+        ]);
+
+        let mut payload = vec![0xF0u8, 0xFF, 0x00, 0x40];
+        payload.extend_from_slice(b"fmt "); // fake chunk id
+        payload.extend_from_slice(&16u32.to_le_bytes()); // fake size field
+        let fake_fmt_id = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: 4,
+                payload,
+            },
+        ]);
+
+        // Both malformed shapes must read the SAME two samples out of the
+        // first data chunk (min(declared 4, available 12) = 4 bytes = 2
+        // samples) — asserted together so a single RED run shows both.
+        let read = |bytes: &[u8]| read_mono_pcm16_16k(bytes).map(|(samples, _)| samples);
+        let expected = vec![-16.0f32 / 32768.0, 0.5];
+        assert_eq!(
+            (read(&fake_data_id), read(&fake_fmt_id)),
+            (Ok(expected.clone()), Ok(expected)),
+            "a short-declared data chunk must be read from the first data chunk, \
+             never from chunk-id bytes inside its own payload"
+        );
     }
 
     /// Contracts 7/8 + all five error variants, including both degenerate
