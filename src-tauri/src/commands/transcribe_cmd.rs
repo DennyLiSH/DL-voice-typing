@@ -1491,12 +1491,14 @@ mod tests {
         // silently showing an empty recording.
         assert!(read_segments("\"not an object\"").is_err());
 
-        // The EMPTY array is the one exception, and it is a serde artifact
-        // rather than a deliberate leniency: `#[serde(default)]` fills the
-        // struct's missing sequence elements from the container default,
-        // so `[]` deserializes into an all-defaults RecordingMetadata and
-        // reads as an empty recording — exactly what the pre-refactor
-        // key-by-key reader produced for it. Pinned here so a future
+        // An ARRAY, however, is a legal struct encoding in serde: its
+        // elements fill the leading fields positionally and the rest come
+        // from the container-level `#[serde(default)]`. So `[]` — and
+        // `[null]`, whose leading element type-matches the first field —
+        // deserialize into an all-defaults RecordingMetadata and read as an
+        // empty recording, exactly what the pre-refactor key-by-key reader
+        // produced for them. This is a serde artifact rather than a
+        // deliberate leniency; it is pinned here so that a future
         // tightening of the loader changes this test on purpose.
         let out = match read_segments("[]") {
             Ok(v) => v,
@@ -1504,8 +1506,9 @@ mod tests {
         };
         assert!(out.segments.is_empty());
         assert_eq!(out.transcription_status, "pending");
+        assert!(read_segments("[null]").is_ok());
+        assert!(read_segments("[1]").is_err());
     }
-
     // --- path traversal ---
 
     #[test]
