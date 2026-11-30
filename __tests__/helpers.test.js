@@ -12,7 +12,9 @@ import {
     blockOf,
     loadFresh,
     loadSettingsDom,
+    loadWindowDom,
     readSource,
+    stripWindowHtml,
     stubTauri,
 } from './helpers.js';
 
@@ -104,6 +106,38 @@ describe('loadSettingsDom', () => {
         loadSettingsDom();
         expect(document.querySelector('script')).toBeNull();
         expect(document.querySelector('link')).toBeNull();
+    });
+});
+
+describe('loadWindowDom', () => {
+    it('loads each window real HTML with its elements and no script/link', () => {
+        const expected = {
+            floating: 2,
+            review: 6,
+            settings: 103,
+            transcribe: 28,
+        };
+        for (const [windowName, idCount] of Object.entries(expected)) {
+            loadWindowDom(windowName);
+            expect(document.querySelectorAll('[id]').length).toBe(idCount);
+            expect(document.querySelectorAll('script').length).toBe(0);
+            expect(document.querySelectorAll('link').length).toBe(0);
+        }
+    });
+});
+
+describe('stripWindowHtml', () => {
+    it('strips comments before script/link so a literal tag in a comment cannot delete the body', () => {
+        const html = [
+            '<!-- the old order matched across this comment: <script> -->',
+            '<div id="kept">text</div>',
+            '<script>void 0;</script>',
+        ].join('\n');
+        const stripped = stripWindowHtml(html);
+        expect(stripped).toContain('id="kept"');
+        expect(stripped).not.toContain('<script');
+        // A window name outside the whitelist throws.
+        expect(() => loadWindowDom('nope')).toThrow();
     });
 });
 

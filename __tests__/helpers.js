@@ -27,11 +27,12 @@
  *   whose guarded listen survives a missing event key instead of
  *   throwing at import time; settings-specific keys (app/autostart/
  *   dialog) are overrides, not defaults.
- * - loadSettingsDom reads the REAL ui/settings.html and strips
- *   <script>/<link> tags — jsdom must not re-run the entry scripts or
- *   fetch the stylesheets. Its strip regexes match ACROSS HTML comments,
- *   so a literal script/link tag inside a comment in ui/settings.html
- *   deletes the whole body — see its own docblock below.
+ * - loadWindowDom reads the REAL ui/<window>.html and strips
+ *   HTML comments, <script> and <link> — jsdom must not re-run the
+ *   entry scripts or fetch the stylesheets. Its strip order is
+ *   comments-first (root-fixed in Round 7 P1 Task 1; the old order
+ *   matched across comments and deleted the whole body).
+ *   loadSettingsDom is a thin delegate to it.
  */
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -179,31 +180,79 @@ export async function loadFresh(modulePath) {
 }
 
 /**
+ * Strip the parts of a window HTML file that jsdom must not act on:
+ * HTML comments, whole script elements and link elements.
+ *
+ * The order matters — comments FIRST. A literal tag written inside a
+ * comment must not be able to start a match that runs into real markup:
+ * the old order (script/link first) deleted the whole <body> whenever a
+ * comment mentioned a script tag, which is why the shipped ui/*.html
+ * comments had to avoid those tag literals. With comments stripped
+ * first, a tag inside a comment is gone before any tag matching runs.
+ * The script/link pass then keeps jsdom from re-running the entry
+ * module or fetching the stylesheets.
+ *
+ * Pure function — no DOM access, so it is directly unit-testable.
+ * @param {string} html
+ * @returns {string} the stripped HTML
+ */
+export function stripWindowHtml(html) {
+    return html
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+        .replace(/<script\b[^>]*\/>/gi, '')
+        .replace(/<link\b[^>]*>/gi, '');
+}
+
+/**
+ * The window HTML files loadWindowDom accepts. A name outside this
+ * list throws — silently loading nothing would turn a typo into a
+ * suite that passes against an empty document.
+ */
+const WINDOW_NAMES = ['floating', 'review', 'settings', 'transcribe'];
+
+/**
+ * Load the REAL ui/<windowName>.html into the jsdom document body.
+ *
+ * Generic entry point for every window fixture (Round 7 P1 Task 1):
+ * loadSettingsDom() is a thin delegate to it, and the transcribe /
+ * review / floating fixtures migrate to it in the same batch. Loading
+ * the real markup instead of a hand-copied fixture is what makes the
+ * fixtures trustworthy — a hand copy silently omits nodes the
+ * production HTML has (the transcribe fixture was missing three ids,
+ * which hid a defect).
+ *
+ * The calling test file must run under the jsdom environment
+ * (`// @vitest-environment jsdom`).
+ *
+ * @param {'floating'|'review'|'settings'|'transcribe'} windowName
+ * @returns {void}
+ */
+export function loadWindowDom(windowName) {
+    if (!WINDOW_NAMES.includes(windowName)) {
+        throw new Error(
+            `loadWindowDom: unknown window name: ${windowName} (expected one of ${WINDOW_NAMES.join(', ')})`,
+        );
+    }
+    document.body.innerHTML = stripWindowHtml(
+        readSource(`ui/${windowName}.html`),
+    );
+}
+
+/**
  * Load the REAL ui/settings.html into the jsdom document body.
  *
- * <script> and <link> tags are stripped with the same pattern as
- * settings.reset-defaults.test.js — jsdom must not re-run the entry
- * scripts or fetch the stylesheets. The calling test file must run
- * under the jsdom environment (`// @vitest-environment jsdom`).
+ * Thin delegate to loadWindowDom('settings') — kept as its own export
+ * because seven test files call it by name.
  *
- * HAZARD — the strip regexes match ACROSS HTML comments:
- *   `.replace(/<script[\s\S]*?<\/script>/g, '')`
- *   `.replace(/<link[^>]*>/g, '')`
- * A literal script tag (or link tag) written INSIDE A COMMENT in
- * ui/settings.html starts a match that runs to the next real closing
- * script tag, so the whole `<body>` is deleted and the jsdom suite dies
- * with null-element errors (observed 2026-11-16: ~107 failing tests,
- * first symptom `whisperModelSelect.addEventListener` on null in
- * ui/model-manager.js). Comment prose must therefore avoid those tag
- * literals — say "script tag" / "link tag" instead. The shipped
- * ui/*.html comments follow this rule (the cache-bust stamp comments in
- * particular). Fixing the stripping itself (parse real tags instead of
- * regex-matching) would change this helper's behavior and is out of
- * scope here — the hazard is documented instead.
+ * HAZARD — was ROOT-FIXED in Round 7 P1 Task 1: the old inline strip
+ * regexes matched ACROSS HTML comments (a literal script/link tag
+ * written inside a comment started a match that ran to the next real
+ * closing script tag, deleting the whole <body> — observed 2026-11-16
+ * as ~107 failing tests). stripWindowHtml now strips comments FIRST,
+ * so a tag inside a comment cannot start a match that runs into real
+ * markup. Pinned by the stripWindowHtml case in helpers.test.js.
  */
 export function loadSettingsDom() {
-    const html = readSource('ui/settings.html')
-        .replace(/<script[\s\S]*?<\/script>/g, '')
-        .replace(/<link[^>]*>/g, '');
-    document.body.innerHTML = html;
+    loadWindowDom('settings');
 }
