@@ -639,6 +639,8 @@ mod tests {
     /// turns this red. Each step's rationale lives in the run() doc's
     /// "startup topological order" contract block — reordering must
     /// update that block and this test's anchors/pairs together.
+    /// Scanned region = production region with whole-line comments
+    /// stripped, and every anchor must occur exactly once in it.
     #[test]
     fn startup_order_ratchet() {
         const RUN_SRC: &str = include_str!("lib.rs");
@@ -654,7 +656,14 @@ mod tests {
         const SWEEP: &str = "sweep_pending_dir(";
         const ENGINE_INIT: &str = "init_and_manage_engine(app.handle()";
 
-        let locate = |marker: &str| RUN_SRC.find(marker).map_or(-1, |o| o as i64);
+        // Scan the production region only (the test module's own const
+        // definitions would otherwise match these anchors), with whole-line
+        // comments stripped. Anchor uniqueness is the seam's contract: a
+        // missing or duplicated anchor panics inside `unique_offset`.
+        let scanned = crate::tests::scrape::strip_line_comments(
+            crate::tests::scrape::production_region(RUN_SRC),
+        );
+        let locate = |marker: &str| crate::tests::scrape::unique_offset(&scanned, marker);
 
         let err_history = locate(ERR_HISTORY);
         let mps_call = locate(MPS_CALL);
@@ -665,9 +674,9 @@ mod tests {
         let engine_init = locate(ENGINE_INIT);
 
         // Ordered pairs (a must appear before b). Failure messages name both
-        // anchors and their found offsets (-1 = anchor missing) so a future
-        // reordering is diagnosable from the output alone.
-        let pairs: [(&str, i64, &str, &str, i64, &str); 6] = [
+        // anchors and their offsets so a future reordering is diagnosable
+        // from the output alone.
+        let pairs: [(&str, usize, &str, &str, usize, &str); 6] = [
             ("salvage", salvage, SALVAGE, "sweep", sweep, SWEEP),
             (
                 "salvage",
@@ -712,7 +721,7 @@ mod tests {
         ];
         for (a_name, a_off, a_marker, b_name, b_off, b_marker) in pairs {
             assert!(
-                a_off >= 0 && b_off >= 0 && a_off < b_off,
+                a_off < b_off,
                 "startup order violated: {a_name} (marker {a_marker:?}, offset {a_off}) must come before \
                  {b_name} (marker {b_marker:?}, offset {b_off}) — see the startup topological order \
                  contract block on run() in lib.rs"
