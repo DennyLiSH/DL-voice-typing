@@ -19,3 +19,4 @@ if (-not (Test-Path $vcvars)) {
 
 Set-Location (Join-Path $PSScriptRoot "..\src-tauri")
 cmd /c "`"$vcvars`" x64 && cargo $CargoArgs"
+exit $LASTEXITCODE
