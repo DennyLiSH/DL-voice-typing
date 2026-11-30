@@ -394,9 +394,10 @@ mod tests {
     /// module was created to remove (the writer could then produce a
     /// name the reader rejects).
     ///
-    /// Only the production part of each file is scraped (everything
-    /// before its `#[cfg(test)]` marker): test fixtures build their own
-    /// paths on purpose.
+    /// Only the production region of each file is scraped (everything
+    /// before its test module, as decided by the shared scrape seam
+    /// `tests::scrape::production_region`): test fixtures build their
+    /// own paths on purpose.
     #[test]
     fn test_no_bare_sidecar_path_join_outside_this_module() {
         const PATTERN: &str = "join(format!";
@@ -420,10 +421,7 @@ mod tests {
             ("data_saving.rs", include_str!("data_saving.rs")),
         ];
         for (name, src) in files {
-            let production = match src.find("#[cfg(test)]") {
-                Some(idx) => &src[..idx],
-                None => src,
-            };
+            let production = crate::tests::scrape::production_region(src);
             // Check-face evidence: the scraped production slice must
             // actually contain code (an empty slice would make the
             // assertion below vacuously true).
