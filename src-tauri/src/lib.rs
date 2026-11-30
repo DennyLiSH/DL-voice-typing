@@ -621,6 +621,7 @@ fn start_watchdog(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     pub(crate) mod policy_audit;
+    pub(crate) mod scrape;
 
     mod data_management_test;
     mod delivery_controller_test;
