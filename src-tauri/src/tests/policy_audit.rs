@@ -51,6 +51,13 @@ pub(crate) fn assert_policy_covers_all_appconfig_fields(
     }
 }
 
+// `clippy::const_is_empty` is suppressed here on purpose. The lint const-folds
+// `NON_PIPELINE_FIELDS.is_empty()` against the *current* definition of the
+// const and rejects the call as a tautology — in either direction (it fires
+// for the populated table and for an emptied one alike). That const-folding is
+// exactly the assumption this guard exists to re-check: if the base table is
+// emptied later, the containment loop below would pass vacuously, and the
+// lint — reading the same emptied const — would have no way to notice.
 /// Both policies' exclusion lists must contain every entry of the shared
 /// base table `NON_PIPELINE_FIELDS` (`commands/mod.rs`).
 ///
@@ -60,7 +67,13 @@ pub(crate) fn assert_policy_covers_all_appconfig_fields(
 /// dropping a base entry from either policy's list then fails here
 /// instead of silently narrowing that policy's field-coverage audit.
 #[test]
+#[allow(clippy::const_is_empty)]
 fn policy_exclusion_lists_cover_non_pipeline_base() {
+    assert!(
+        !crate::commands::NON_PIPELINE_FIELDS.is_empty(),
+        "the shared base table NON_PIPELINE_FIELDS is empty — the containment loop below \
+         would pass vacuously"
+    );
     let classic = crate::commands::recording_session::KNOWN_UNSNAPSHOTED_FIELDS;
     let record_only = crate::commands::record_only_session::RECORD_ONLY_KNOWN_UNSNAPSHOTED_FIELDS;
     for base in crate::commands::NON_PIPELINE_FIELDS {
