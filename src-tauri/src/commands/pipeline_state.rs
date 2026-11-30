@@ -1454,22 +1454,24 @@ mod sm_verb_tests {
         // spells the contiguous token it scrapes for (same trick as the
         // sm_call pairing test in this file).
         const NEEDLE: &str = concat!("PipelineState", "::new(");
-        let mut files: Vec<std::path::PathBuf> = Vec::new();
-        collect_rs_files(std::path::Path::new("src"), &mut files);
-        // Check-face evidence: the walk must have found the source tree
-        // (a wrong working directory would otherwise make the count
+        // Shared scrape seam (src/tests/scrape.rs) owns the file set: every
+        // `.rs` under `src/`, manifest-relative paths, fail-loud on read
+        // errors. The scan is deliberately RAW — no production-region cut,
+        // no comment stripping — because the only legal call site lives in
+        // the test-only `TestComponents::build`: a production-scoped search
+        // would find zero hits and the ratchet would measure air.
+        let sources = crate::tests::scrape::rs_sources();
+        // Check-face evidence: the seam must have found the source tree
+        // (a wrong manifest anchor would otherwise make the count
         // vacuously zero).
         assert!(
-            files.len() >= 10,
-            "the source walk found only {} files — the test's working directory \
-             must be the crate root",
-            files.len()
+            sources.len() >= 50,
+            "the shared scrape seam returned only {} sources — the source tree \
+             is not where the seam is anchored",
+            sources.len()
         );
-        let mut hits: Vec<(std::path::PathBuf, usize)> = Vec::new();
-        for path in &files {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
-            };
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        for (path, text) in &sources {
             let count = text.matches(NEEDLE).count();
             if count > 0 {
                 hits.push((path.clone(), count));
@@ -1490,21 +1492,6 @@ mod sm_verb_tests {
             hits[0].1, 1,
             "pipeline_state.rs must contain exactly one constructor call site"
         );
-    }
-
-    /// Collect every `.rs` file under `dir` (recursive).
-    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                out.push(path);
-            }
-        }
     }
 
     #[test]

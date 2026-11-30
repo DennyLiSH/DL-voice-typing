@@ -165,7 +165,6 @@ pub fn get_last_errors(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn capacity_truncates_to_20_keeping_newest() {
@@ -281,18 +280,26 @@ mod tests {
     // 2. every `*-error` emit literal is a recorded channel (a new error
     //    emit cannot silently bypass the user-facing history).
     //
-    // The scraper is hand-rolled (no new dependencies): walk
-    // CARGO_MANIFEST_DIR/src recursively and recognize two call forms —
-    // the dot-prefixed `emit` call (event name = FIRST string literal
-    // after the paren; multi-line calls that open the paren and put the
-    // name on the next line are the dominant form, so whitespace/newlines/
-    // line comments between are skipped) and `emit_to` (event name =
-    // SECOND literal; the first is the target label). A call
-    // not followed by a string literal contributes nothing: variable event
-    // names, trait `fn emit(` definitions (no dot prefix), and doc-comment
-    // mentions like `AppHandle.emit()` all fall out naturally. Literals must
-    // match the channel-name shape (`[A-Za-z0-9_-]+`) so payload fragments
-    // are ignored.
+    // The scraper is hand-rolled (no new dependencies). The shared scrape
+    // seam (src/tests/scrape.rs) supplies WHICH files and WHAT counts as
+    // production code: every `.rs` under `src/` except the `src/tests/`
+    // subtree (the integration tests emit their own fixture names — same
+    // boundary the frontend event-registry contract uses), and within each
+    // file only the production region (everything before the test module)
+    // with whole-line comments stripped. Direction 1 therefore cannot be
+    // satisfied by a test-only literal any more.
+    //
+    // This module recognizes two call forms — the dot-prefixed `emit` call
+    // (event name = FIRST string literal after the paren; multi-line calls
+    // that open the paren and put the name on the next line are the
+    // dominant form, so whitespace/newlines/line comments between are
+    // skipped) and `emit_to` (event name = SECOND literal; the first is
+    // the target label). A call not followed by a string literal
+    // contributes nothing: variable event names, trait `fn emit(`
+    // definitions (no dot prefix), and doc-comment mentions like
+    // `AppHandle.emit()` all fall out naturally. Literals must match the
+    // channel-name shape (`[A-Za-z0-9_-]+`) so payload fragments are
+    // ignored.
     //
     // Comment discipline: do NOT write the exact dot-prefixed call shape
     // (`emit` preceded by a dot and followed by an open paren) in comments —
@@ -300,23 +307,6 @@ mod tests {
     // comments, and a comment-shaped call makes its paren-balancer ingest
     // unrelated literals as event names (2026-11-14 P8 Task 3 rehearsal
     // finding).
-
-    /// Recursively collect `*.rs` files under `dir` (sorted for a stable
-    /// scrape order). Unreadable directories/files panic loudly — the
-    /// scraper must never silently shrink its view of the tree.
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let entries = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("emit-literal scraper: read_dir {}: {e}", dir.display()));
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                out.push(path);
-            }
-        }
-    }
 
     /// Skip whitespace and `//` line comments; return the position of the
     /// next token. Only line comments occur between emit-call arguments.
@@ -411,25 +401,39 @@ mod tests {
 
     #[test]
     fn recorded_events_contract_scrapes_emit_literals() {
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect_rs_files(&src_dir, &mut files);
-        assert!(
-            !files.is_empty(),
-            "emit-literal scraper collected no .rs files under {}",
-            src_dir.display()
-        );
-
+        // The shared scrape seam owns WHICH files are scanned (every `.rs`
+        // under `src/`, manifest-relative paths, fail-loud on read errors)
+        // and WHAT counts as production code (the region before the test
+        // module, whole-line comments stripped). This contract adds only
+        // the domain-specific rules on top:
+        //  - the `src/tests/` subtree is skipped — the integration tests
+        //    emit their own fixture names, which are not event channels
+        //    (same boundary as the frontend event-registry contract);
+        //  - the parser recognizes the two call forms.
+        let mut scanned_files = 0usize;
         let mut emitted: BTreeSet<String> = BTreeSet::new();
-        for path in &files {
-            let content = std::fs::read_to_string(path)
-                .unwrap_or_else(|e| panic!("emit-literal scraper: read {}: {e}", path.display()));
-            scrape_emit_literals(&content, &mut emitted);
+        for (path, content) in crate::tests::scrape::rs_sources() {
+            if path.starts_with("src/tests/") {
+                continue;
+            }
+            scanned_files += 1;
+            let region = crate::tests::scrape::strip_line_comments(
+                crate::tests::scrape::production_region(&content),
+            );
+            scrape_emit_literals(&region, &mut emitted);
         }
+        // Check-face evidence: the scan must have covered a real source
+        // tree and found real emit literals (a broken seam would otherwise
+        // make both directions vacuously satisfiable).
+        assert!(
+            scanned_files >= 50,
+            "the emit-literal scrape covered only {scanned_files} production \
+             files — the shared scrape seam did not deliver the source tree"
+        );
         assert!(
             !emitted.is_empty(),
-            "emit-literal scraper found zero emit literals in src/**/*.rs — \
-             scraper broken or src tree unreadable"
+            "emit-literal scraper found zero emit literals in the production \
+             regions of src/**/*.rs — scraper broken or src tree unreadable"
         );
 
         // Direction 1: every recorded event has a real emit site.
@@ -440,10 +444,10 @@ mod tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "RECORDED_EVENTS entries with no emit literal in src/**/*.rs \
-             (the emit site was removed/renamed or moved to a non-literal \
-             form the scraper cannot see — update RECORDED_EVENTS or restore \
-             a literal emit): {missing:?}"
+            "RECORDED_EVENTS entries with no emit literal in the production \
+             regions of src/**/*.rs (the emit site was removed/renamed or \
+             moved to a non-literal form the scraper cannot see — update \
+             RECORDED_EVENTS or restore a literal emit): {missing:?}"
         );
 
         // Direction 2: every `*-error` emit literal is a conscious record
