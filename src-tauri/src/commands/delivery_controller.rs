@@ -303,13 +303,6 @@ impl DeliveryController {
             return;
         }
 
-        // Store text for the review window to fetch on load.
-        ps.review().store_text(final_text.clone());
-        debug!(
-            "show_review: stored pending text ({} chars)",
-            final_text.len()
-        );
-
         let was_shown_on_press = ps.review().was_shown_on_press();
 
         if was_shown_on_press {
@@ -348,6 +341,19 @@ impl DeliveryController {
         if let Some(hwnd) = ps.review().take_foreground() {
             self.store_foreground(hwnd);
         }
+
+        // Store text for the review window to fetch on load. Classic
+        // (hidden-window) arrival path only — the already-visible window
+        // receives text via set_review_text instead, so the was_shown_on_press
+        // branch above must NOT write the slot (stale text would leak into the
+        // next RealtimeReview session's on-press show, which fetches the slot
+        // via get_review_text without storing first — the Classic path always
+        // overwrites the slot before show, so it can never see residue).
+        ps.review().store_text(final_text.clone());
+        debug!(
+            "show_review: stored pending text ({} chars)",
+            final_text.len()
+        );
 
         if self.window_controller.show_review_near_caret() {
             debug!("show_review: window shown, review-show emitted");
@@ -398,10 +404,6 @@ impl DeliveryController {
         ps.sm_stop_recording();
         ps.sm_transcribing_to_reviewing();
         self.window_controller.hide_floating();
-
-        if let Some(text) = accumulated {
-            ps.review().store_text(text);
-        }
 
         if let Some(hwnd) = ps.review().take_foreground() {
             self.store_foreground(hwnd);

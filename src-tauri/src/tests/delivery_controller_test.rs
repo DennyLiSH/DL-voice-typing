@@ -966,8 +966,13 @@ async fn realtime_review_handoff_saves_clipboard_and_advances_state() {
         "realtime_review_handoff must NOT inject (no paste path)"
     );
     assert_eq!(ps.sm_state(), Some(StateTag::Reviewing));
-    // store_text was called with "accumulated":
-    assert_eq!(review.get_text(), Some("accumulated".to_string()));
+    // The slot stays empty: the review window was already visible on press —
+    // text reaches it via transcription-partial events, never through the slot.
+    assert_eq!(
+        review.get_text(),
+        None,
+        "realtime_review_handoff must not store accumulated text in the review text slot"
+    );
     // foreground was migrated from review_provider.take_foreground() to delivery context.
     // DeliveryContext.context is private — use pub(crate) take_context() to inspect.
     let TakenContext {
@@ -980,6 +985,31 @@ async fn realtime_review_handoff_saves_clipboard_and_advances_state() {
         foreground_hwnd,
         Some(42),
         "sentinel from MockReviewProvider::save_foreground"
+    );
+}
+
+#[tokio::test]
+async fn review_text_slot_stays_empty_after_realtime_handoff() {
+    let mock_cb = Arc::new(MockClipboard::new());
+    let review = Arc::new(MockReviewProvider::new());
+    let (ps, _emitter) = build_ps_with_clipboard_and_review(mock_cb.clone(), review.clone());
+
+    // Drive state to Recording; realtime_review_handoff internally runs
+    // sm_stop_recording -> sm_transcribing_to_reviewing.
+    ps.sm_start_recording();
+
+    ps.delivery()
+        .realtime_review_handoff(&ps, Some("上一段".to_string()));
+
+    // The review window was already visible when the handoff happened — text
+    // reaches it via transcription-partial events, never through the slot. The
+    // slot must stay empty so the NEXT RealtimeReview session's on-press show
+    // (whose review-show handler fetches the slot via get_review_text without
+    // storing first) cannot show this session's leftover text.
+    assert_eq!(
+        review.get_text(),
+        None,
+        "realtime_review_handoff must not write the review text slot (already-visible window path)"
     );
 }
 
@@ -1030,11 +1060,12 @@ async fn show_review_was_shown_on_press_branch_stores_context_no_inject() {
         mock_cb.saved(),
         "show_review always calls clipboard.save before branching"
     );
-    // store_text was called unconditionally with the final text.
+    // The slot stays empty: the was_shown_on_press path delivers text via
+    // set_review_text (direct write into the already-visible window).
     assert_eq!(
         mock_review.get_text(),
-        Some("final text".to_string()),
-        "show_review must store final text in review provider"
+        None,
+        "show_review must not store final text when the window is already visible"
     );
     // store_context populated. DeliveryContext.context is private; field name is
     // `data_saving` (not `review_data`). Use take_context() to inspect.
@@ -1059,6 +1090,51 @@ async fn show_review_was_shown_on_press_branch_stores_context_no_inject() {
     assert!(
         rd.llm_text.is_none(),
         "llm_text must be None when llm_enabled is false"
+    );
+}
+
+#[tokio::test]
+async fn review_text_slot_stays_empty_when_shown_on_press() {
+    let mock_cb = Arc::new(MockClipboard::new());
+    let mock_review = Arc::new(MockReviewProvider::new());
+    let (ps, _emitter) = build_ps_with_clipboard_and_review(mock_cb.clone(), mock_review.clone());
+
+    // Review window already visible on press.
+    mock_review.set_shown_on_press(true);
+
+    // Drive state to Transcribing:
+    to_transcribing(&ps);
+
+    // AppConfig::default().llm_enabled is false, so llm_transition must be
+    // false (must equal SessionPolicy.llm_enabled).
+    let policy = SessionPolicy::from_config(&AppConfig::default());
+    let perf = crate::perf::PerfMetrics::new(0);
+    let save_result = Some(SaveResult {
+        wav_path: PathBuf::from("test.wav"),
+        json_path: PathBuf::from("test.json"),
+    });
+
+    ps.delivery()
+        .show_review(
+            &ps,
+            "final text".to_string(),
+            "raw transcription".to_string(),
+            save_result,
+            &policy,
+            perf,
+            PerfTimer::start(),
+            false,
+        )
+        .await;
+
+    // The was_shown_on_press path delivers text via set_review_text (direct
+    // write into the already-visible window) — the slot must stay empty so
+    // the NEXT RealtimeReview session's on-press show cannot show leftover
+    // text (its review-show handler fetches the slot via get_review_text).
+    assert_eq!(
+        mock_review.get_text(),
+        None,
+        "show_review must not write the review text slot when the window is already visible"
     );
 }
 
