@@ -1,11 +1,13 @@
 //! WAV byte-format single source: canonical 44-byte header construction,
-//! placeholder-header open, finalize size rewrite, and chunk-walk salvage.
+//! placeholder-header open, finalize size rewrite, chunk-walk salvage, and
+//! the read side ([`read_mono_pcm16_16k`]) used by the transcribe window.
 //!
 //! Every producer of recording WAV files (classic pipeline via
 //! `data_saving::write_wav`, record-only streaming via `streaming_recorder`)
 //! delegates its byte-format knowledge here, so a layout change happens in
 //! exactly one place. All functions are byte-identical to the pre-extraction
-//! inline implementations.
+//! inline implementations — with one deliberate exception: the read side no
+//! longer assumes the fixed 44-byte header (see [`read_mono_pcm16_16k`]).
 //!
 //! Salvage design (also the doc for [`fix_truncated`]): the data chunk is
 //! located by WALKING the RIFF chunk list instead of assuming the fixed
@@ -172,6 +174,132 @@ pub fn fix_truncated(path: &Path) -> Result<HeaderFix, AppError> {
         std::io::ErrorKind::InvalidData,
         "no data chunk found",
     )))
+}
+
+/// Read-side error taxonomy for [`read_mono_pcm16_16k`]. The transcribe
+/// window maps each variant to a fixed user-facing message via an
+/// exhaustive match (no wildcard arm — a new variant is a compile error
+/// there), so variant names are part of the error-message contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WavReadError {
+    /// Fewer than 12 bytes (not even the RIFF/WAVE descriptor), or a fmt
+    /// chunk whose body declares >= 16 bytes but fewer are actually present
+    /// (the file ends inside the fmt body).
+    TooShort,
+    /// The RIFF/WAVE magic bytes do not match.
+    NotWav,
+    /// No `fmt ` chunk at all, a fmt body declaring < 16 bytes, or fmt
+    /// fields outside 16kHz mono 16-bit PCM (includes the
+    /// WAVE_FORMAT_EXTENSIBLE tag 0xFFFE — refused like any non-PCM tag).
+    UnsupportedFormat,
+    /// No `data` chunk found. A chunk header truncated below 8 bytes also
+    /// ends the walk as MissingDataChunk (a half-written "data" id without
+    /// its size field is indistinguishable from no data chunk).
+    MissingDataChunk,
+    /// The data chunk's EFFECTIVE length (min(declared, actually
+    /// available)) is odd — the last byte would be half a sample. Never
+    /// silently dropped.
+    OddDataLength,
+}
+
+/// Read 16kHz mono 16-bit PCM samples from an in-memory WAV file.
+/// Returns `(samples, duration_ms)` with the same duration formula as the
+/// pre-extraction reader: `samples.len() * 1000 / 16_000`, saturating to
+/// `u32`.
+///
+/// The `fmt ` and `data` chunks are located by WALKING the RIFF chunk list
+/// (same traversal shape as [`fix_truncated`]: u64 widths, saturating
+/// arithmetic, at least 8 bytes of forward progress per iteration) instead
+/// of assuming the fixed 44-byte layout — third-party WAVs (e.g. ffmpeg
+/// output with LIST/INFO metadata) legitimately carry extra chunks, and
+/// chunk order is not assumed (a data chunk before `fmt ` reads the same).
+///
+/// Behavior contract:
+/// - samples = min(declared data size, bytes actually available). A file
+///   truncated mid-payload (including our [`PLACEHOLDER_SIZE`] `u32::MAX`
+///   declaration) reads what is present instead of erroring; when the
+///   declaration fits, trailing chunks after `data` are NOT sampled.
+/// - non-data odd-length chunks skip their RIFF pad byte; only an odd
+///   EFFECTIVE data length is [`WavReadError::OddDataLength`].
+/// - format fields are taken exclusively from the `fmt ` chunk body:
+///   missing fmt or a declared body < 16 bytes →
+///   [`WavReadError::UnsupportedFormat`] (never a fallback to fixed
+///   offsets, which would re-introduce the 44-byte assumption on malformed
+///   files); declared >= 16 but fewer bytes present →
+///   [`WavReadError::TooShort`].
+///
+/// Error precedence edge: a valid-magic file of 12..20 bytes has no
+/// complete chunk header at all, so `fmt ` cannot be found →
+/// `UnsupportedFormat` (not `TooShort`) — the walk cannot even see one.
+pub(crate) fn read_mono_pcm16_16k(bytes: &[u8]) -> Result<(Vec<f32>, u32), WavReadError> {
+    if bytes.len() < 12 {
+        return Err(WavReadError::TooShort);
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(WavReadError::NotWav);
+    }
+    let len = bytes.len() as u64;
+    // Walk the chunk list from offset 12; collect fmt and data wherever
+    // they appear (order-independent).
+    let mut off: u64 = 12;
+    let mut fmt_body: Option<(u64, u64)> = None; // (body offset, declared size)
+    let mut data_body: Option<(u64, u64)> = None; // (body offset, declared size)
+    while off + 8 <= len {
+        let hdr = &bytes[off as usize..(off + 8) as usize];
+        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        let body = off + 8;
+        if &hdr[0..4] == b"fmt " {
+            fmt_body = Some((body, sz));
+        } else if &hdr[0..4] == b"data" {
+            data_body = Some((body, sz));
+        }
+        // RIFF chunks are word-aligned: an odd body size carries one pad byte.
+        off = body.saturating_add(sz).saturating_add(sz & 1);
+    }
+    let Some((fmt_off, fmt_declared)) = fmt_body else {
+        return Err(WavReadError::UnsupportedFormat);
+    };
+    if fmt_declared < 16 {
+        return Err(WavReadError::UnsupportedFormat);
+    }
+    if len.saturating_sub(fmt_off) < 16 {
+        return Err(WavReadError::TooShort);
+    }
+    let u16_at = |off: u64| u16::from_le_bytes([bytes[off as usize], bytes[off as usize + 1]]);
+    let u32_at = |off: u64| {
+        u32::from_le_bytes([
+            bytes[off as usize],
+            bytes[off as usize + 1],
+            bytes[off as usize + 2],
+            bytes[off as usize + 3],
+        ])
+    };
+    let audio_format = u16_at(fmt_off);
+    let channels = u16_at(fmt_off + 2);
+    let sample_rate = u32_at(fmt_off + 4);
+    let bits_per_sample = u16_at(fmt_off + 14);
+    if audio_format != 1
+        || channels != 1
+        || sample_rate != TARGET_SAMPLE_RATE
+        || bits_per_sample != 16
+    {
+        return Err(WavReadError::UnsupportedFormat);
+    }
+    let Some((data_off, data_declared)) = data_body else {
+        return Err(WavReadError::MissingDataChunk);
+    };
+    let available = len.saturating_sub(data_off);
+    let effective = data_declared.min(available);
+    if effective % 2 != 0 {
+        return Err(WavReadError::OddDataLength);
+    }
+    let payload = &bytes[data_off as usize..(data_off + effective) as usize];
+    let samples: Vec<f32> = payload
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect();
+    let duration_ms = (samples.len() as u64 * 1000 / 16_000).min(u32::MAX as u64) as u32;
+    Ok((samples, duration_ms))
 }
 
 #[cfg(test)]
@@ -358,5 +486,312 @@ mod tests {
         };
         assert_eq!(after_second, after_first);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Read side (read_mono_pcm16_16k) ---
+
+    /// A complete 16-byte fmt body: PCM (1), mono, 16kHz, byte-rate 32000,
+    /// block-align 2, 16 bits.
+    fn fmt_pcm_mono_16k() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u16.to_le_bytes()); // audio_format = PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&16_000u32.to_le_bytes());
+        b.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+        b.extend_from_slice(&2u16.to_le_bytes()); // block align
+        b.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        b
+    }
+
+    /// One raw RIFF chunk: id + LE size + body (+1 pad byte when the body
+    /// length is odd, per the RIFF word-alignment rule).
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(id);
+        c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        c.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    /// Chunk-list entries for [`build_wav`]: an ordinary chunk whose
+    /// declared size equals its body length, or a data chunk whose size
+    /// field is independent of the bytes actually present (truncation /
+    /// placeholder simulations).
+    enum TestChunk {
+        Chunk(&'static [u8; 4], Vec<u8>),
+        Data { declared: u32, payload: Vec<u8> },
+    }
+
+    /// Assemble a raw WAV byte vector: RIFF/WAVE descriptor + the caller's
+    /// chunk list in the given order (layout tests need arbitrary orders,
+    /// e.g. data before fmt). The RIFF size field is patched at the end.
+    fn build_wav(chunks: &[TestChunk]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&[0u8; 4]); // patched below
+        bytes.extend_from_slice(b"WAVE");
+        for c in chunks {
+            match c {
+                TestChunk::Chunk(id, body) => bytes.extend_from_slice(&chunk(id, body)),
+                TestChunk::Data { declared, payload } => {
+                    bytes.extend_from_slice(b"data");
+                    bytes.extend_from_slice(&declared.to_le_bytes());
+                    bytes.extend_from_slice(payload);
+                }
+            }
+        }
+        let riff = (bytes.len() as u32 - 8).to_le_bytes();
+        bytes[4..8].copy_from_slice(&riff);
+        bytes
+    }
+
+    fn pcm_payload(samples_in: &[i16]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for s in samples_in {
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+        payload
+    }
+
+    fn expected_samples(samples_in: &[i16]) -> Vec<f32> {
+        samples_in.iter().map(|&s| s as f32 / 32768.0).collect()
+    }
+
+    /// Contracts 1/3/6: round-trip through our own writer (sample-for-sample
+    /// and the duration formula), zero-length data, and lenient reads when
+    /// the declared data size exceeds the bytes actually present (plain
+    /// truncation and the `u32::MAX` placeholder).
+    #[test]
+    fn wav_read_round_trips_and_lenient_lengths() {
+        // Round-trip: write_full_header + payload reads back exactly.
+        let samples_in: Vec<i16> = (0..32).map(|i| (i * 1000 - 15000) as i16).collect();
+        let payload = pcm_payload(&samples_in);
+        let mut bytes = Vec::new();
+        {
+            let mut c = Cursor::new(&mut bytes);
+            assert!(write_full_header(&mut c, samples_in.len() as u32, 16_000, 1, 16).is_ok());
+        }
+        bytes.extend_from_slice(&payload);
+        let (samples, duration_ms) = read_mono_pcm16_16k(&bytes).expect("round-trip must read");
+        assert_eq!(samples, expected_samples(&samples_in), "sample-for-sample");
+        assert_eq!(duration_ms, 2); // 32 samples * 1000 / 16000, int div
+
+        // Zero-length data → empty samples, duration 0.
+        let zero = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: 0,
+                payload: vec![],
+            },
+        ]);
+        let (samples, duration_ms) =
+            read_mono_pcm16_16k(&zero).expect("zero-length data must read");
+        assert!(samples.is_empty());
+        assert_eq!(duration_ms, 0);
+
+        // Declared (16) > available (10 bytes = 5 samples) → lenient read of
+        // the real bytes, not an error.
+        let full_samples: Vec<i16> = (0..8).map(|i| (i * 1000) as i16).collect();
+        let payload = pcm_payload(&full_samples);
+        let truncated = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: 16,
+                payload: payload[..10].to_vec(),
+            },
+        ]);
+        let (samples, _) =
+            read_mono_pcm16_16k(&truncated).expect("truncated payload must read leniently");
+        assert_eq!(samples.len(), 5);
+        assert_eq!(samples[4], 4000.0 / 32768.0);
+
+        // Our write_placeholder `u32::MAX` declaration also reads leniently.
+        let mut placeholder = Vec::new();
+        {
+            let mut c = Cursor::new(&mut placeholder);
+            assert!(write_placeholder(&mut c).is_ok());
+        }
+        placeholder.extend_from_slice(&payload);
+        let (samples, duration_ms) =
+            read_mono_pcm16_16k(&placeholder).expect("u32::MAX placeholder must read leniently");
+        assert_eq!(samples.len(), 8);
+        assert_eq!(samples[7], 7000.0 / 32768.0);
+        assert_eq!(duration_ms, 0); // 8 samples → 0 ms (int div)
+    }
+
+    /// Contracts 2/4/5: the chunk walk is layout-independent — LIST/INFO
+    /// before data, data before fmt, trailing chunks after data excluded,
+    /// odd-length non-data chunks skipped through their pad byte.
+    #[test]
+    fn wav_read_walks_chunks_in_any_layout() {
+        let samples_in: Vec<i16> = (1..=6).map(|i| (i * 111) as i16).collect();
+        let payload = pcm_payload(&samples_in);
+        let expected = expected_samples(&samples_in);
+        let data_declared = samples_in.len() as u32 * 2;
+
+        // LIST/INFO between fmt and data (26-byte even body → no pad).
+        let with_list = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Chunk(b"LIST", b"INFOISFT0123456789abcdefgh".to_vec()),
+            TestChunk::Data {
+                declared: data_declared,
+                payload: payload.clone(),
+            },
+        ]);
+        let (samples, _) = read_mono_pcm16_16k(&with_list).expect("LIST before data must read");
+        assert_eq!(samples, expected, "LIST between fmt and data");
+
+        // Data BEFORE fmt reads the same samples (order-independent walk).
+        let data_first = build_wav(&[
+            TestChunk::Data {
+                declared: data_declared,
+                payload: payload.clone(),
+            },
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+        ]);
+        let (samples, _) = read_mono_pcm16_16k(&data_first).expect("data-first layout must read");
+        assert_eq!(samples, expected, "data before fmt");
+
+        // Trailing chunks after data are NOT sampled: only the declared
+        // data bytes become samples.
+        let with_tail = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: data_declared,
+                payload: payload.clone(),
+            },
+            TestChunk::Chunk(b"LIST", b"ID3TAGS0123456789abcdefgh".to_vec()),
+        ]);
+        let (samples, _) =
+            read_mono_pcm16_16k(&with_tail).expect("trailing LIST must not break read");
+        assert_eq!(
+            samples, expected,
+            "trailing chunk bytes must not be sampled"
+        );
+
+        // Odd-length non-data chunk carries one pad byte; the walk skips it
+        // and the data chunk after it is located correctly.
+        let odd_list = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Chunk(b"LIST", b"INFOISFT0123456789abcdefghijklm".to_vec()), // 31 bytes
+            TestChunk::Data {
+                declared: data_declared,
+                payload: payload.clone(),
+            },
+        ]);
+        assert_eq!(b"INFOISFT0123456789abcdefghijklm".len() % 2, 1);
+        let (samples, _) =
+            read_mono_pcm16_16k(&odd_list).expect("odd LIST pad byte must be skipped");
+        assert_eq!(samples, expected, "data located after the padded odd chunk");
+    }
+
+    /// Contracts 7/8 + all five error variants, including both degenerate
+    /// fmt layouts (no fmt chunk; fmt body declaring < 16 bytes).
+    #[test]
+    fn wav_read_rejects_degenerate_layouts() {
+        // TooShort: fewer than 12 bytes (not even the RIFF/WAVE descriptor).
+        let err = read_mono_pcm16_16k(&[0u8; 11]).expect_err("11 bytes must be TooShort");
+        assert_eq!(err, WavReadError::TooShort);
+
+        // NotWav: 12+ bytes with wrong magic.
+        let err = read_mono_pcm16_16k(&[0u8; 100]).expect_err("zero magic must be NotWav");
+        assert_eq!(err, WavReadError::NotWav);
+
+        // UnsupportedFormat: no fmt chunk at all.
+        let no_fmt = build_wav(&[TestChunk::Data {
+            declared: 4,
+            payload: vec![0, 0, 0, 0],
+        }]);
+        let err =
+            read_mono_pcm16_16k(&no_fmt).expect_err("missing fmt chunk must be UnsupportedFormat");
+        assert_eq!(err, WavReadError::UnsupportedFormat);
+
+        // UnsupportedFormat: fmt body declares only 10 bytes.
+        let short_fmt = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()[..10].to_vec()),
+            TestChunk::Data {
+                declared: 4,
+                payload: vec![0, 0, 0, 0],
+            },
+        ]);
+        let err = read_mono_pcm16_16k(&short_fmt)
+            .expect_err("fmt body declaring < 16 must be UnsupportedFormat");
+        assert_eq!(err, WavReadError::UnsupportedFormat);
+
+        // TooShort: fmt declares 16 but the file ends inside the fmt body.
+        let cut = build_wav(&[TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k())]);
+        let cut = &cut[..cut.len() - 4]; // chop the last 4 fmt bytes
+        let err =
+            read_mono_pcm16_16k(cut).expect_err("file ending inside the fmt body must be TooShort");
+        assert_eq!(err, WavReadError::TooShort);
+
+        // UnsupportedFormat: WAVE_FORMAT_EXTENSIBLE (0xFFFE) refused like
+        // any non-PCM tag (same verdict as the old reader).
+        let mut ext = fmt_pcm_mono_16k();
+        ext[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        let extensible = build_wav(&[
+            TestChunk::Chunk(b"fmt ", ext),
+            TestChunk::Data {
+                declared: 4,
+                payload: vec![0, 0, 0, 0],
+            },
+        ]);
+        let err = read_mono_pcm16_16k(&extensible)
+            .expect_err("WAVE_FORMAT_EXTENSIBLE must be UnsupportedFormat");
+        assert_eq!(err, WavReadError::UnsupportedFormat);
+
+        // UnsupportedFormat: each fmt field outside 16kHz mono 16-bit.
+        let mut stereo = fmt_pcm_mono_16k();
+        stereo[2..4].copy_from_slice(&2u16.to_le_bytes());
+        let mut low_rate = fmt_pcm_mono_16k();
+        low_rate[4..8].copy_from_slice(&8_000u32.to_le_bytes());
+        let mut eight_bit = fmt_pcm_mono_16k();
+        eight_bit[14..16].copy_from_slice(&8u16.to_le_bytes());
+        for (label, body) in [
+            ("stereo", stereo),
+            ("rate 8kHz", low_rate),
+            ("8-bit", eight_bit),
+        ] {
+            let wav = build_wav(&[
+                TestChunk::Chunk(b"fmt ", body),
+                TestChunk::Data {
+                    declared: 4,
+                    payload: vec![0, 0, 0, 0],
+                },
+            ]);
+            let err =
+                read_mono_pcm16_16k(&wav).expect_err(&format!("{label} must be UnsupportedFormat"));
+            assert_eq!(err, WavReadError::UnsupportedFormat, "{label}");
+        }
+
+        // MissingDataChunk: a valid fmt but no data chunk.
+        let no_data = build_wav(&[TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k())]);
+        let err =
+            read_mono_pcm16_16k(&no_data).expect_err("missing data chunk must be MissingDataChunk");
+        assert_eq!(err, WavReadError::MissingDataChunk);
+
+        // Contract 8: a chunk header truncated below 8 bytes ends the walk —
+        // a half-written "data" id without its size field is MissingDataChunk.
+        let mut half_header = build_wav(&[TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k())]);
+        half_header.extend_from_slice(b"data");
+        let err = read_mono_pcm16_16k(&half_header)
+            .expect_err("truncated data header must be MissingDataChunk");
+        assert_eq!(err, WavReadError::MissingDataChunk);
+
+        // OddDataLength: the data chunk's effective length
+        // (min(declared, available) = 3) is odd — never silently truncated.
+        let odd = build_wav(&[
+            TestChunk::Chunk(b"fmt ", fmt_pcm_mono_16k()),
+            TestChunk::Data {
+                declared: 3,
+                payload: vec![1, 2, 3],
+            },
+        ]);
+        let err =
+            read_mono_pcm16_16k(&odd).expect_err("odd effective data length must be OddDataLength");
+        assert_eq!(err, WavReadError::OddDataLength);
     }
 }

@@ -16,6 +16,7 @@ use crate::llm::correction::CorrectionOutcome;
 use crate::recording_name::resolve_recording;
 use crate::speech::Segment;
 use crate::util::TakeOnceSlot;
+use crate::wav::{WavReadError, read_mono_pcm16_16k};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -617,37 +618,28 @@ fn recordings_base_dir(ps: &PipelineState) -> Result<PathBuf, CommandError> {
 }
 
 /// Read a 16kHz mono 16-bit PCM WAV into f32 samples, validating the header.
-/// Returns (samples, duration_ms).
+/// Returns (samples, duration_ms). Byte-format knowledge (chunk walk,
+/// lenient lengths, format checks) lives in `wav::read_mono_pcm16_16k`;
+/// this wrapper only maps the read error to the user-facing message. The
+/// mapping is an exhaustive match with no wildcard arm — a new
+/// `WavReadError` variant is a compile error here, forcing the new failure
+/// mode to get a reviewed message.
 fn read_wav_samples(path: &Path) -> Result<(Vec<f32>, u32), CommandError> {
     let bytes = std::fs::read(path).map_err(|e| CommandError::io(e, "failed to read recording"))?;
-    if bytes.len() < 44 {
-        return Err(CommandError::validation("录音文件损坏（头部不完整）"));
-    }
-    let u16_at = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-    let u32_at = |off: usize| {
-        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-    };
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(CommandError::validation("录音文件损坏（非 WAV 格式）"));
-    }
-    if u16_at(20) != 1 || u16_at(22) != 1 || u32_at(24) != 16_000 || u16_at(34) != 16 {
-        return Err(CommandError::validation(
+    match read_mono_pcm16_16k(&bytes) {
+        Ok(result) => Ok(result),
+        Err(WavReadError::TooShort) => Err(CommandError::validation("录音文件损坏（头部不完整）")),
+        Err(WavReadError::NotWav) => Err(CommandError::validation("录音文件损坏（非 WAV 格式）")),
+        Err(WavReadError::UnsupportedFormat) => Err(CommandError::validation(
             "录音格式不支持（需要 16kHz 单声道 16-bit PCM）",
-        ));
+        )),
+        Err(WavReadError::MissingDataChunk) => {
+            Err(CommandError::validation("录音文件损坏（缺少 data 块）"))
+        }
+        Err(WavReadError::OddDataLength) => {
+            Err(CommandError::validation("录音文件损坏（数据长度为奇数）"))
+        }
     }
-    if &bytes[36..40] != b"data" {
-        return Err(CommandError::validation("录音文件损坏（缺少 data 块）"));
-    }
-    let payload = &bytes[44..];
-    if payload.len() % 2 != 0 {
-        return Err(CommandError::validation("录音文件损坏（数据长度为奇数）"));
-    }
-    let samples: Vec<f32> = payload
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-        .collect();
-    let duration_ms = (samples.len() as u64 * 1000 / 16_000).min(u32::MAX as u64) as u32;
-    Ok((samples, duration_ms))
 }
 
 /// Lenient metadata → RecordingSegments mapping: missing fields get
@@ -776,6 +768,148 @@ mod tests {
         bytes[36..40].copy_from_slice(b"data");
         assert!(std::fs::write(&path, &bytes).is_ok());
         assert!(read_wav_samples(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Behavior-level RED test (Round 7 R13): a third-party WAV whose data
+    /// chunk is preceded by a LIST/INFO chunk must still be readable. The
+    /// old reader assumed a fixed 44-byte header and rejected this layout
+    /// with "缺少 data 块".
+    #[test]
+    fn read_wav_samples_accepts_a_leading_list_chunk() {
+        let dir = temp_dir("wav-list");
+        let path = dir.join("list.wav");
+        let samples_in: [i16; 5] = [100, -200, 300, -400, 500];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&[0u8; 4]); // patched below
+        bytes.extend_from_slice(b"WAVE");
+        // fmt chunk (16-byte PCM mono 16kHz 16-bit)
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes());
+        bytes.extend_from_slice(&32_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        // LIST/INFO chunk between fmt and data (26-byte even payload, no pad)
+        bytes.extend_from_slice(b"LIST");
+        bytes.extend_from_slice(&26u32.to_le_bytes());
+        bytes.extend_from_slice(b"INFOISFT0123456789abcdefgh");
+        // data chunk
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&((samples_in.len() * 2) as u32).to_le_bytes());
+        for s in &samples_in {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let riff = (bytes.len() as u32 - 8).to_le_bytes();
+        bytes[4..8].copy_from_slice(&riff);
+        assert!(std::fs::write(&path, &bytes).is_ok());
+
+        let read = read_wav_samples(&path);
+        assert!(
+            read.is_ok(),
+            "WAV with a LIST chunk before data must be accepted, got: {:?}",
+            read.as_ref().err().map(|e| e.message.clone())
+        );
+        let Ok((samples, duration_ms)) = read else {
+            return;
+        };
+        let expected: Vec<f32> = samples_in.iter().map(|&s| s as f32 / 32768.0).collect();
+        assert_eq!(samples, expected, "samples must match one for one");
+        assert_eq!(duration_ms, 0); // 5 samples * 1000 / 16000 = 0 (int div)
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pin the five user-facing messages byte-for-byte: one assertion per
+    /// `WavReadError` variant, each driving `read_wav_samples` through a
+    /// purpose-built malformed file.
+    #[test]
+    fn read_wav_samples_reports_each_user_facing_message() {
+        fn err_message(read: Result<(Vec<f32>, u32), CommandError>) -> String {
+            match read {
+                Err(e) => e.message,
+                Ok(_) => panic!("expected an error"),
+            }
+        }
+        let dir = temp_dir("wav-messages");
+
+        // TooShort — fewer than 12 bytes.
+        let path = dir.join("short.wav");
+        assert!(std::fs::write(&path, [0u8; 10]).is_ok());
+        assert_eq!(
+            err_message(read_wav_samples(&path)),
+            "录音文件损坏（头部不完整）"
+        );
+
+        // NotWav — 12+ bytes, wrong magic.
+        let path = dir.join("magic.wav");
+        assert!(std::fs::write(&path, [0u8; 100]).is_ok());
+        assert_eq!(
+            err_message(read_wav_samples(&path)),
+            "录音文件损坏（非 WAV 格式）"
+        );
+
+        // UnsupportedFormat — fmt fields outside 16kHz mono 16-bit PCM
+        // (sample rate 8kHz, canonical 44-byte layout otherwise).
+        let path = dir.join("rate.wav");
+        let mut bytes = vec![0u8; 44];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WAVE");
+        bytes[12..16].copy_from_slice(b"fmt "); // chunk id (walked, not fixed-offset)
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes()); // fmt size
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bytes[22..24].copy_from_slice(&1u16.to_le_bytes());
+        bytes[24..28].copy_from_slice(&8_000u32.to_le_bytes()); // wrong rate
+        bytes[34..36].copy_from_slice(&16u16.to_le_bytes());
+        bytes[36..40].copy_from_slice(b"data");
+        assert!(std::fs::write(&path, &bytes).is_ok());
+        assert_eq!(
+            err_message(read_wav_samples(&path)),
+            "录音格式不支持（需要 16kHz 单声道 16-bit PCM）"
+        );
+
+        // MissingDataChunk — a valid fmt but no data chunk.
+        let path = dir.join("no-data.wav");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&28u32.to_le_bytes()); // 36 total - 8
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes());
+        bytes.extend_from_slice(&32_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        assert!(std::fs::write(&path, &bytes).is_ok());
+        assert_eq!(
+            err_message(read_wav_samples(&path)),
+            "录音文件损坏（缺少 data 块）"
+        );
+
+        // OddDataLength — data chunk whose effective length is odd.
+        let path = dir.join("odd.wav");
+        let mut bytes = vec![0u8; 44];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WAVE");
+        bytes[12..16].copy_from_slice(b"fmt "); // chunk id (walked, not fixed-offset)
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes()); // fmt size
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bytes[22..24].copy_from_slice(&1u16.to_le_bytes());
+        bytes[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+        bytes[34..36].copy_from_slice(&16u16.to_le_bytes());
+        bytes[36..40].copy_from_slice(b"data");
+        bytes[40..44].copy_from_slice(&1u32.to_le_bytes()); // odd declared size
+        bytes.push(0x7F); // one actual byte → effective length 1
+        assert!(std::fs::write(&path, &bytes).is_ok());
+        assert_eq!(
+            err_message(read_wav_samples(&path)),
+            "录音文件损坏（数据长度为奇数）"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
