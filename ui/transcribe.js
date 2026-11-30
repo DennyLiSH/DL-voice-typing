@@ -20,7 +20,7 @@
 //   8. Window refocus refreshes the list; done recordings render stored
 //      segments without re-transcribing.
 
-import { call, reportError } from './lib/api.js';
+import { call, rawInvoke, reportError } from './lib/api.js';
 import { hideBanner, showBanner } from './lib/banner.js';
 import { confirmDialog } from './lib/confirm-dialog.js';
 import {
@@ -44,6 +44,10 @@ import {
     uiFlags,
 } from './lib/transcribe.js';
 import { createTranscribeController } from './lib/transcribe-controller.js';
+import {
+    buildModelOptions,
+    populateTranscribeModelSelect,
+} from './lib/transcribe-models.js';
 
 const state = {
     items: [],
@@ -671,12 +675,17 @@ async function initModelSelect() {
     const select = $('transcribe-model');
     if (!select) return;
     try {
-        const models = await call('get_whisper_models', {});
+        // rawInvoke, not call: both the invoke failure and the local
+        // processing failure are reported exactly once by the
+        // reportError below. call() would forward its own rejection too,
+        // and a second reportError on top of that would double-report.
+        const models = await rawInvoke('get_whisper_models', {});
         populateTranscribeModelSelect(select, buildModelOptions(models));
     } catch (_e) {
-        // 可见反馈而非静默降级（全局规则 Prefer Errors Over Silent
-        // Degradation）：隐藏下拉 + toast 告知；核心转录不受影响。错误
-        // 已由 call() 自动转发 log_frontend_error，本处不重复。
+        // Visible feedback rather than silent degradation (global rule
+        // "Prefer Errors Over Silent Degradation"): hide the dropdown and
+        // tell the user; core transcription is unaffected.
+        reportError(_e, 'transcribe-init-model-select');
         select.hidden = true;
         showToast('模型列表加载失败，使用默认模型', true);
     }

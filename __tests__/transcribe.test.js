@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { stubTauri } from './helpers.js';
+import { loadWindowDom, stubTauri } from './helpers.js';
 
 // The re-transcription confirmation goes through the shared in-app dialog.
 vi.mock('../ui/lib/confirm-dialog.js', () => ({
@@ -281,38 +281,6 @@ const SEGS = {
     dropped_blocks: 0,
 };
 
-const BODY_HTML = `
-    <button id="btn-refresh"></button>
-    <div id="list-error" hidden></div>
-    <div id="rec-list" role="listbox" aria-label="录音列表"></div>
-    <div id="rec-empty" hidden></div>
-    <div id="detail-empty"></div>
-    <div id="detail" hidden>
-        <span id="detail-title"></span>
-        <span id="detail-badges"></span>
-        <audio id="audio" controls></audio>
-        <span id="audio-error" hidden></span>
-        <button id="btn-transcribe"></button>
-        <input type="checkbox" id="chk-llm">
-        <button id="btn-cancel" hidden></button>
-        <div id="progress-wrap" hidden>
-            <div id="progress-fill"></div>
-            <span id="progress-label"></span>
-        </div>
-        <div id="segments"></div>
-        <div id="segments-loading" hidden>
-            <div class="skel-row"></div>
-        </div>
-        <div id="segments-empty" hidden></div>
-        <textarea id="merged" readonly></textarea>
-        <button id="btn-edit-merged"></button>
-        <button id="btn-done-edit-merged" hidden></button>
-        <button id="btn-inject"></button>
-        <span id="inject-spinner" hidden></span>
-    </div>
-    <div id="toast" hidden></div>
-`;
-
 let listeners;
 let invokeMock;
 let scrollSpy;
@@ -338,7 +306,7 @@ async function loadFresh(invokeImpl) {
     scrollSpy = vi.fn();
     Element.prototype.scrollIntoView = scrollSpy;
 
-    document.body.innerHTML = BODY_HTML;
+    loadWindowDom('transcribe');
     vi.resetModules();
     await import('../ui/transcribe.js');
     await flush();
@@ -359,6 +327,8 @@ function defaultInvoke(cmd) {
             return Promise.resolve(SEGS);
         case 'read_recording_audio':
             return Promise.resolve([0, 1, 2, 3]);
+        case 'get_whisper_models':
+            return Promise.resolve({ built_in: {}, custom: [] });
         default:
             return Promise.resolve(null);
     }
@@ -397,6 +367,69 @@ describe('list loading', () => {
         const rows = document.querySelectorAll('.rec-row');
         expect(rows.length).toBe(1);
         expect(rows[0].querySelector('.badge-done').textContent).toBe('已转录');
+    });
+});
+
+describe('model selector', () => {
+    // Regression (Round 7 P1): the per-recording model selector never
+    // worked — ui/transcribe.js called buildModelOptions /
+    // populateTranscribeModelSelect without importing them, so the call
+    // threw a ReferenceError, the catch branch hid the dropdown and
+    // showed a "模型列表加载失败" toast. The hand-copied fixture hid it
+    // because it had no #transcribe-model element at all.
+    it('populates the model selector when models are downloaded', async () => {
+        await loadFresh((cmd) =>
+            cmd === 'get_whisper_models'
+                ? Promise.resolve({
+                      built_in: { tiny: true },
+                      custom: ['m.bin'],
+                  })
+                : defaultInvoke(cmd),
+        );
+        await flush();
+        const select = get('transcribe-model');
+        expect([...select.options].map((o) => o.value)).toEqual([
+            '',
+            'tiny',
+            'custom:m.bin',
+        ]);
+        expect(select.hidden).toBe(false);
+        expect(get('toast').hidden).toBe(true);
+    });
+
+    // Log forwarding (Round 7 P1): the catch branch used not to forward
+    // the errors the try block raised AFTER call() returned, so a broken
+    // model payload never reached the backend log for two months. The
+    // fix switches to rawInvoke + reportError — which must still report
+    // EXACTLY once (call() would have forwarded its own rejection too,
+    // which is what made a plain call() + reportError pair double-report).
+    it('reports a malformed model payload to the log exactly once', async () => {
+        await loadFresh((cmd) =>
+            cmd === 'get_whisper_models'
+                ? Promise.resolve({ built_in: null, custom: [] })
+                : defaultInvoke(cmd),
+        );
+        await flush();
+        expect(get('toast').hidden).toBe(false);
+        const logCalls = invokeMock.mock.calls.filter(
+            (c) => c[0] === 'log_frontend_error',
+        );
+        expect(logCalls.length).toBe(1);
+        expect(logCalls[0][1].context).toBe('transcribe-init-model-select');
+    });
+
+    it('reports a failed model load to the log exactly once (no double report)', async () => {
+        await loadFresh((cmd) =>
+            cmd === 'get_whisper_models'
+                ? Promise.reject(new Error('boom'))
+                : defaultInvoke(cmd),
+        );
+        await flush();
+        expect(get('toast').hidden).toBe(false);
+        const logCalls = invokeMock.mock.calls.filter(
+            (c) => c[0] === 'log_frontend_error',
+        );
+        expect(logCalls.length).toBe(1);
     });
 });
 
