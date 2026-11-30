@@ -390,7 +390,9 @@ impl DeliveryController {
     ///
     /// The review window was already shown on press, so this only saves the
     /// clipboard, advances the state machine, hides the floating window, and
-    /// migrates the foreground handle into our context.
+    /// migrates the foreground handle into our context. If the entry
+    /// transitions fail (state is not Recording), the handoff aborts instead:
+    /// clipboard restored, state reset to Idle, no window or foreground moves.
     pub(crate) fn realtime_review_handoff(&self, ps: &PipelineState, accumulated: Option<String>) {
         info!(
             "realtime_review_handoff: accumulated={} chars",
@@ -401,8 +403,20 @@ impl DeliveryController {
             warn!("realtime_review_handoff: clipboard save failed: {e}");
         }
 
-        ps.sm_stop_recording();
-        ps.sm_transcribing_to_reviewing();
+        let stopped = ps.sm_stop_recording();
+        let transitioned = ps.sm_transcribing_to_reviewing();
+        if !stopped || !transitioned {
+            warn!(
+                "realtime_review_handoff: sm entry transition failed (stopped={stopped}, transitioned={transitioned}); restoring clipboard and aborting"
+            );
+            if let Err(e) = self.restore_clipboard() {
+                warn!(
+                    "realtime_review_handoff: clipboard restore failed on transition-failure path: {e}"
+                );
+            }
+            ps.sm_reset();
+            return;
+        }
         self.window_controller.hide_floating();
 
         if let Some(hwnd) = ps.review().take_foreground() {

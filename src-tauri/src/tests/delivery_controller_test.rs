@@ -1014,6 +1014,80 @@ async fn review_text_slot_stays_empty_after_realtime_handoff() {
 }
 
 #[tokio::test]
+async fn realtime_review_handoff_aborts_and_restores_clipboard_when_not_recording() {
+    let mock_cb = Arc::new(MockClipboard::new());
+    let review = Arc::new(MockReviewProvider::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+
+    let (base_ps, _emitter) = build_ps();
+    let ps = base_ps
+        .test_components()
+        .with_clipboard(mock_cb.clone())
+        .with_review(review.clone())
+        .with_window_controller(Arc::new(CallRecordingWindowController {
+            calls: calls.clone(),
+        }))
+        .build();
+
+    // No state driving — the machine stays at Idle, so both entry transitions
+    // (sm_stop_recording / sm_transcribing_to_reviewing) fail. This is the
+    // "not recording" premise, not an oversight.
+    assert_eq!(ps.sm_state(), Some(StateTag::Idle));
+
+    // Seed the foreground sentinel (MockReviewProvider hardcodes 42) so the
+    // abort path has something to NOT migrate. Without seeding, the "context
+    // foreground == None" assertion would pass vacuously — nothing was ever
+    // stored. With a seeded sentinel, the pre-fix code (unconditional
+    // take_foreground + store_foreground) puts 42 into the delivery context
+    // and empties the provider, so BOTH foreground assertions below go red.
+    review.save_foreground();
+
+    ps.delivery()
+        .realtime_review_handoff(&ps, Some("accumulated".to_string()));
+
+    // Entry-transition failure recipe (mirrors show_review's abort arm):
+    // clipboard restored, no window manipulation, no foreground capture.
+    assert!(
+        mock_cb.restored(),
+        "clipboard must be restored when the entry transition fails (else user's clipboard is silently held)"
+    );
+    let recorded = crate::util::lock_mutex(&calls, "rw_controller")
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    assert!(
+        !recorded.contains(&"hide_floating".to_string()),
+        "hide_floating must not run on the abort path (got {recorded:?})"
+    );
+
+    // Foreground double assertion — both halves exist so this cannot pass
+    // vacuously: (a) the delivery context must NOT hold the sentinel (abort
+    // arm stores no foreground); (b) the review provider must STILL hold it
+    // (abort arm neither consumes nor migrates it). Pre-fix, the
+    // unconditional take+store moved 42 into the context, failing both.
+    let TakenContext {
+        foreground_hwnd,
+        review_data: _,
+        perf: _,
+        press_timer: _,
+    } = ps.delivery().take_context();
+    assert_eq!(
+        foreground_hwnd, None,
+        "foreground must not be stored into the delivery context on the abort path"
+    );
+    assert_eq!(
+        review.take_foreground(),
+        Some(42),
+        "sentinel must still live in the review provider (abort path must not consume it)"
+    );
+
+    assert_eq!(
+        ps.sm_state(),
+        Some(StateTag::Idle),
+        "realtime_review_handoff must leave state at Idle after the abort"
+    );
+}
+
+#[tokio::test]
 async fn show_review_was_shown_on_press_branch_stores_context_no_inject() {
     let mock_cb = Arc::new(MockClipboard::new());
     let mock_review = Arc::new(MockReviewProvider::new());
