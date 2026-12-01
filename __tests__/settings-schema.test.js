@@ -13,7 +13,7 @@ import {
     hotkeySpecsOf,
     SETTINGS_FIELDS,
 } from '../ui/lib/settings-schema.js';
-import { readSource } from './helpers.js';
+import { blockOf, readSource } from './helpers.js';
 
 const SETTINGS_HTML = readSource('ui/settings.html');
 
@@ -27,15 +27,16 @@ function scrapeDomDefsKeys() {
     ).toBeGreaterThanOrEqual(0);
     const end = SRC.indexOf('};', start);
     const block = SRC.slice(start, end);
-    // Two valid shapes per key: inline `{ ... }` (simple fields) and a
-    // factory call like `hotkeyField({ ... })` (hotkey slots). Both must
+    // Two valid shapes per key: inline `{ ... }` (toggle / delegated
+    // fields) and a factory call like `hotkeyField({ ... })` /
+    // `valueField({ ... })` (hotkey slots and plain fields). Both must
     // register the key against SETTINGS_FIELDS — the scrape here is the
     // schema-wiring contract, not a structural equivalence check.
     const inline = [...block.matchAll(/^ {4}([a-z_0-9]+): \{$/gm)].map(
         (m) => m[1],
     );
     const factory = [
-        ...block.matchAll(/^ {4}([a-z_0-9]+): hotkeyField\(\{$/gm),
+        ...block.matchAll(/^ {4}([a-z_0-9]+): (hotkeyField|valueField)\(\{$/gm),
     ].map((m) => m[1]);
     return [...inline, ...factory];
 }
@@ -95,6 +96,54 @@ describe('settings field list single-source contract', () => {
                 `${key} is object-valued and needs a custom equal`,
             ).toBeTypeOf('function');
         }
+    });
+});
+
+describe('DOM_DEFS plain-field factory hazard-pin', () => {
+    it('plain setting fields must go through the valueField factory', () => {
+        // The DOM_DEFS block is taken with an EXPLICIT end marker: the
+        // default '}' would stop at the first entry and scan only one of
+        // the 17 fields (a check surface that is nearly empty — the guard
+        // would then be green for the wrong reason).
+        const block = blockOf(SRC, 'const DOM_DEFS = {', '\n};');
+
+        // Check-surface non-empty assertion: every schema key must be
+        // present as a 4-space-indented entry of the block. If the block
+        // were not captured (or a key were renamed), the violation scan
+        // below would vacuously find nothing.
+        const entryRe = /^ {4}([a-z_0-9]+):/gm;
+        const entryMatches = [...block.matchAll(entryRe)];
+        const entries = entryMatches.map((m) => m[1]);
+        for (const key of SETTINGS_FIELDS.map((f) => f.key)) {
+            expect(
+                entries,
+                `DOM_DEFS block must contain key "${key}" (block capture broken?)`,
+            ).toContain(key);
+        }
+        expect(entries.length).toBeGreaterThan(0);
+
+        // Hazard-pin: a plain field written as a hand-written object
+        // literal (`get: () => <el>.value`) is the drift this pin guards
+        // against — it splits the field's wiring from its dirty listener
+        // and makes "add a field" a two-place edit again.
+        // llm_api_key is exempt by shape: its get is a channel call, not
+        // an element read (and it keeps its own hand-written entry).
+        const bareGetRe = /get:\s*\(\)\s*=>\s*[A-Za-z_$][\w$]*\.value/;
+        const violations = [];
+        for (let i = 0; i < entryMatches.length; i++) {
+            const m = entryMatches[i];
+            const end =
+                i + 1 < entryMatches.length
+                    ? entryMatches[i + 1].index
+                    : block.length;
+            if (bareGetRe.test(block.slice(m.index, end))) {
+                violations.push(m[1]);
+            }
+        }
+        expect(
+            violations,
+            'plain fields must use valueField({ ... }), not hand-written get/set literals',
+        ).toEqual([]);
     });
 });
 

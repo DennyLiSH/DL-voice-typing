@@ -313,6 +313,35 @@ describe('api-url credential warning hint visibility', () => {
     });
 });
 
+describe('API-key dirty-state wiring (plain-field factory migration guard)', () => {
+    beforeEach(async () => {
+        await loadFresh();
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
+    it('typing in the API key marks the form dirty and enables the save button', async () => {
+        // The API key is the ONE plain field that keeps its hand-written
+        // DOM_DEFS entry and its hand-written dirty listener (its get/set
+        // carry the masked-marker semantics the valueField factory cannot
+        // express). This pins that listener: without it the form would
+        // stay clean after the user types a key and the save button would
+        // stay disabled.
+        const { isFormDirty } = await import('../ui/lib/form-state.js');
+        expect(isFormDirty(), 'form starts clean').toBe(false);
+
+        const apiKey = document.getElementById('api-key');
+        apiKey.value = 'sk-typed-by-user';
+        apiKey.dispatchEvent(new Event('input'));
+
+        expect(isFormDirty()).toBe(true);
+        expect(document.getElementById('save-btn').disabled).toBe(false);
+    });
+});
+
 describe('help page recent-errors section', () => {
     afterEach(() => {
         vi.unstubAllGlobals();

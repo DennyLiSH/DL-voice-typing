@@ -115,6 +115,37 @@ const hotkeyField = ({ prefix, optional, fallback }) => ({
     },
 });
 
+/**
+ * Factory for the plain setting fields (a <select> or a text <input>).
+ *
+ * It owns BOTH halves of such a field: the get/set wiring AND the
+ * dirty-state listener. Before this factory the two halves lived in
+ * different places — the wiring inside DOM_DEFS, the listener in a
+ * hand-written `addEventListener` block further down the file — so
+ * adding a field meant editing two spots and a forgotten listener left
+ * the field silently non-dirty.
+ *
+ * @param {Object} opts
+ * @param {HTMLElement} opts.el - the control to read/write
+ * @param {string[]} opts.events - DOM events that mark the form dirty
+ * @param {() => string} [opts.read] - value reader (default: el.value)
+ * @param {(value: string) => void} [opts.write] - value writer
+ *   (default: el.value = value || '')
+ * @returns {{get: () => string, set: (value: string) => void}}
+ */
+function valueField({ el, events, read, write }) {
+    const get = read ?? (() => el.value);
+    const set =
+        write ??
+        ((v) => {
+            el.value = v || '';
+        });
+    for (const evt of events) {
+        el.addEventListener(evt, updateDirtyState);
+    }
+    return { get, set };
+}
+
 // --- Toggles -----------------------------------------------------------
 //
 // The handles are created here (DOM_DEFS below needs their get/set) and
@@ -187,12 +218,13 @@ const recordOnlyToggleState = bindToggle(recordOnlyToggle, {
  * whisper_model delegates to model-manager getSelectedModel/setSelectedModel.
  */
 const DOM_DEFS = {
-    language: {
-        get: () => languageSelect.value,
-        set: (v) => {
+    language: valueField({
+        el: languageSelect,
+        events: ['change'],
+        write: (v) => {
             languageSelect.value = v || 'zh';
         },
-    },
+    }),
     hotkey: hotkeyField({
         prefix: 'hotkey',
         optional: false,
@@ -209,12 +241,11 @@ const DOM_DEFS = {
             updateLlmFieldsState(!!v);
         },
     },
-    llm_api_url: {
-        get: () => apiUrlInput.value.trim(),
-        set: (v) => {
-            apiUrlInput.value = v || '';
-        },
-    },
+    llm_api_url: valueField({
+        el: apiUrlInput,
+        events: ['input'],
+        read: () => apiUrlInput.value.trim(),
+    }),
     llm_api_key: {
         // The sentinel discrimination and the wipe intent live in the
         // channel — this is the DOM source, the only place that can tell
@@ -231,18 +262,18 @@ const DOM_DEFS = {
             }
         },
     },
-    llm_model: {
-        get: () => modelInput.value.trim(),
-        set: (v) => {
-            modelInput.value = v || '';
-        },
-    },
-    download_mirror: {
-        get: () => downloadMirrorSelect.value,
-        set: (v) => {
+    llm_model: valueField({
+        el: modelInput,
+        events: ['input'],
+        read: () => modelInput.value.trim(),
+    }),
+    download_mirror: valueField({
+        el: downloadMirrorSelect,
+        events: ['change'],
+        write: (v) => {
             downloadMirrorSelect.value = v || 'hf-mirror';
         },
-    },
+    }),
     data_saving_enabled: {
         get: () => dataSavingToggleState.get(),
         set: (v) => {
@@ -250,12 +281,11 @@ const DOM_DEFS = {
             updateDataSavingFieldsState(!!v);
         },
     },
-    data_saving_path: {
-        get: () => dataSavingPath.value.trim(),
-        set: (v) => {
-            dataSavingPath.value = v || '';
-        },
-    },
+    data_saving_path: valueField({
+        el: dataSavingPath,
+        events: ['input'],
+        read: () => dataSavingPath.value.trim(),
+    }),
     review_before_paste: {
         get: () => reviewToggleState.get(),
         set: (v) => reviewToggleState.set(v),
@@ -420,8 +450,6 @@ btnBrowsePath.addEventListener('click', async () => {
     }
 });
 
-dataSavingPath.addEventListener('input', updateDirtyState);
-
 toggleKeyBtn.addEventListener('click', () => {
     const input = apiKeyInput;
     if (input.type === 'password') {
@@ -488,12 +516,13 @@ export function getCurrentConfig() {
     return Object.fromEntries(FIELDS.map(({ key, get }) => [key, get()]));
 }
 
-// Track changes on all inputs
-languageSelect.addEventListener('change', updateDirtyState);
-downloadMirrorSelect.addEventListener('change', updateDirtyState);
-apiUrlInput.addEventListener('input', updateDirtyState);
+// Track changes on all inputs.
+// The plain fields (language / api-url / model / download-mirror /
+// data-saving-path) bind their own dirty listener inside the
+// valueField factory — see DOM_DEFS. Only the API key keeps a
+// hand-written listener here: its get/set carry the masked-marker
+// semantics and cannot be expressed by the valueField factory.
 apiKeyInput.addEventListener('input', updateDirtyState);
-modelInput.addEventListener('input', updateDirtyState);
 
 // Hotkey combo controls: 3 modifier checkboxes + main-key <select> for each
 // of the two combos. The form fetches the spec via specFromUI(); any of
