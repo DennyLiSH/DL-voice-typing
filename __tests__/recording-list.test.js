@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { stubTauri } from './helpers.js';
 
-// recordings.js transitively imports api.js, which evaluates
-// `window.__TAURI__.core` at module load. Stub it before the import so
-// the controller's import graph doesn't blow up under jsdom.
+// api.js resolves the Tauri global at CALL time, never at module load,
+// so importing recordings.js does not evaluate `window.__TAURI__`.
+// The stub is still installed before the import so the controller's
+// import graph sees a fully-formed global under jsdom.
 stubTauri({ core: { invoke: vi.fn() } });
 URL.createObjectURL = vi.fn(() => 'blob:mock-url');
 URL.revokeObjectURL = vi.fn();
