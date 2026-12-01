@@ -169,6 +169,77 @@ mod tests {
     }
 
     #[test]
+    fn load_tolerates_missing_llm_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        // A config.json written by an older build (before llm_enabled
+        // existed) must parse through the same chain load() uses: the
+        // missing key takes its own default and every other stored setting
+        // survives. load() resolves its directory from dirs::config_dir(),
+        // which cannot be redirected to a temp dir, so this exercises the
+        // parse chain itself (read_to_string -> from_str -> decrypt_at_load)
+        // against a temp file instead of calling load().
+        let dir = std::env::temp_dir().join("dl-voice-typing-test-missing-llm-enabled");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let config = AppConfig {
+            hotkey: HotkeySpec {
+                ctrl: true,
+                shift: false,
+                alt: false,
+                vk: 0x78, // F9 — differs from the default RightCtrl (0xA3)
+            },
+            llm_enabled: true,
+            language: crate::config::Language::En,
+            whisper_model: WhisperModel::Small,
+            llm_api_url: "https://api.example.com/v1".to_string(),
+            llm_api_key: "sk-test-plain-key".to_string(),
+            llm_model: "gpt-4o-mini".to_string(),
+            data_saving_enabled: true,
+            data_saving_path: "D:\\recordings".to_string(),
+            ..Default::default()
+        };
+
+        // Drop llm_enabled, as an older build would have written it.
+        let mut value = serde_json::to_value(&config)?;
+        value
+            .as_object_mut()
+            .ok_or("serialized config is not an object")?
+            .remove("llm_enabled");
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(&path, serde_json::to_string_pretty(&value)?)?;
+
+        // Plaintext values do not start with "DPAPI:", so decrypt_at_load
+        // leaves them as-is (auto-migrate on next save).
+        let content = fs::read_to_string(&path)?;
+        let mut loaded: AppConfig = serde_json::from_str(&content)?;
+        loaded.decrypt_at_load()?;
+
+        assert!(!loaded.llm_enabled, "missing key must take its default");
+        // The hotkey uses a custom default fn (#[serde(default =
+        // "default_hotkey")]) — pin that the stored spec survives the
+        // parse instead of being reset to that default.
+        assert_eq!(
+            loaded.hotkey,
+            HotkeySpec {
+                ctrl: true,
+                shift: false,
+                alt: false,
+                vk: 0x78,
+            }
+        );
+        assert_eq!(loaded.language, crate::config::Language::En);
+        assert_eq!(loaded.whisper_model, WhisperModel::Small);
+        assert_eq!(loaded.llm_api_url, "https://api.example.com/v1");
+        assert_eq!(loaded.llm_api_key, "sk-test-plain-key");
+        assert_eq!(loaded.llm_model, "gpt-4o-mini");
+        assert!(loaded.data_saving_enabled);
+        assert_eq!(loaded.data_saving_path, "D:\\recordings");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_load_missing_file_returns_default() {
         // Ensure the config_path won't collide with real config
         let result = AppConfig::load();

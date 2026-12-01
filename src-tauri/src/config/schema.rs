@@ -36,15 +36,19 @@ pub struct AppConfig {
     pub whisper_model: WhisperModel,
 
     /// Whether LLM post-processing is enabled.
+    #[serde(default)]
     pub llm_enabled: bool,
 
     /// LLM API base URL.
+    #[serde(default)]
     pub llm_api_url: String,
 
     /// LLM API key.
+    #[serde(default)]
     pub llm_api_key: String,
 
     /// LLM model name.
+    #[serde(default)]
     pub llm_model: String,
 
     /// Download mirror.
@@ -282,6 +286,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A config.json written by an older build lacks the keys that build
+    /// did not know. Every field must therefore deserialize to its default
+    /// when its key is missing — otherwise `load()` fails and lib.rs falls
+    /// back to AppConfig::default(), wiping the user's other settings.
+    #[test]
+    fn every_appconfig_key_is_optional_on_disk() {
+        let full = serde_json::to_value(AppConfig::default()).unwrap();
+        let obj = full.as_object().unwrap();
+        let mut missing = Vec::new();
+        for key in obj.keys() {
+            let mut reduced = obj.clone();
+            reduced.remove(key);
+            if serde_json::from_value::<AppConfig>(serde_json::Value::Object(reduced)).is_err() {
+                missing.push(key.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "AppConfig fields that reject a config.json missing the key (add #[serde(default)]): {missing:?}"
+        );
     }
 
     #[test]
