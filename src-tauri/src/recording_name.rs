@@ -40,7 +40,10 @@ pub(crate) const JSON_EXT: &str = "json";
 /// Every extension a recording may have. The pair is always moved,
 /// counted and swept together — a third sidecar (e.g. `.srt`) would
 /// have to be added here and would then be covered by all of those
-/// call sites at once.
+/// call sites at once, GIVEN that `RecordingFiles` gains a third field
+/// to carry the third resolved path: the move site zips this list
+/// against a two-element sidecar array and would silently drop a third
+/// extension (see the note at that zip in `recording_store.rs`).
 pub(crate) const EXTENSIONS: [&str; 2] = [WAV_EXT, JSON_EXT];
 
 /// Validate that `filename` is a `YYYY-MM-DD_HH-MM-SS` stem and contains no
@@ -388,6 +391,37 @@ mod tests {
         assert!(files.json.ends_with(format!("{stem}.json")));
     }
 
+    /// The production files that are allowed to reference the
+    /// recording-path helpers. The bare-join guard scans exactly these;
+    /// the positive pin `guard_list_covers_every_production_user_of_recording_paths`
+    /// derives the covered set from the source tree and proves this list
+    /// does not fall behind it.
+    ///
+    /// The owner module `recording_name.rs` is deliberately NOT listed:
+    /// it is `sidecar_path`'s definition site and the one legal home of
+    /// `join(format!(…))` — listing it would make the bare-join guard
+    /// permanently red.
+    const GUARDED_FILES: [(&str, &str); 6] = [
+        (
+            "commands/data_management_cmd.rs",
+            include_str!("commands/data_management_cmd.rs"),
+        ),
+        (
+            "commands/record_only_session.rs",
+            include_str!("commands/record_only_session.rs"),
+        ),
+        (
+            "commands/transcribe_cmd.rs",
+            include_str!("commands/transcribe_cmd.rs"),
+        ),
+        (
+            "streaming_recorder.rs",
+            include_str!("streaming_recorder.rs"),
+        ),
+        ("data_saving.rs", include_str!("data_saving.rs")),
+        ("recording_store.rs", include_str!("recording_store.rs")),
+    ];
+
     /// Surface guard: the naming rule has ONE owner. A bare
     /// `join(format!("{…}"))` in a production file means a second place
     /// re-implements the `<stem>.<ext>` rule — the exact drift this
@@ -401,27 +435,7 @@ mod tests {
     #[test]
     fn test_no_bare_sidecar_path_join_outside_this_module() {
         const PATTERN: &str = "join(format!";
-        let files: [(&str, &str); 6] = [
-            (
-                "commands/data_management_cmd.rs",
-                include_str!("commands/data_management_cmd.rs"),
-            ),
-            (
-                "commands/record_only_session.rs",
-                include_str!("commands/record_only_session.rs"),
-            ),
-            (
-                "commands/transcribe_cmd.rs",
-                include_str!("commands/transcribe_cmd.rs"),
-            ),
-            (
-                "streaming_recorder.rs",
-                include_str!("streaming_recorder.rs"),
-            ),
-            ("data_saving.rs", include_str!("data_saving.rs")),
-            ("recording_store.rs", include_str!("recording_store.rs")),
-        ];
-        for (name, src) in files {
+        for (name, src) in GUARDED_FILES {
             let production = crate::tests::scrape::production_region(src);
             // Check-face evidence: the scraped production slice must
             // actually contain code (an empty slice would make the
@@ -435,6 +449,63 @@ mod tests {
                 "{name} builds a recording path by hand - use recording_name::sidecar_path"
             );
         }
+    }
+
+    /// Positive pin for `GUARDED_FILES`: the bare-join guard's file list
+    /// was hand-maintained, so a new production file that builds
+    /// recording paths would silently escape the scan. Derive the set of
+    /// production users from the source tree and require every one of
+    /// them to be listed.
+    #[test]
+    fn guard_list_covers_every_production_user_of_recording_paths() {
+        const QUALIFIED: &str = "recording_name::";
+        const CALL: &str = "sidecar_path(";
+        /// The owner module — `sidecar_path` is defined there, and that
+        /// file is the one legal home of `join(format!(…))`. It is
+        /// deliberately absent from `GUARDED_FILES`.
+        const OWNER: &str = "recording_name.rs";
+
+        let listed: std::collections::BTreeSet<&str> =
+            GUARDED_FILES.iter().map(|(name, _)| *name).collect();
+
+        let mut users: Vec<String> = Vec::new();
+        for (path, src) in crate::tests::scrape::rs_sources() {
+            // `rs_sources` yields manifest-relative paths ("src/…");
+            // `GUARDED_FILES` entries are relative to `src/`.
+            let Some(rel) = path.strip_prefix("src/") else {
+                continue;
+            };
+            // The `src/tests/` subtree is skipped — the integration tests
+            // there are not production code and build their own fixture
+            // paths on purpose (same convention as the `RECORDED_EVENTS`
+            // contract in `commands/error_history.rs`).
+            if rel.starts_with("tests/") {
+                continue;
+            }
+            if rel == OWNER {
+                continue;
+            }
+            let production = crate::tests::scrape::production_region(&src);
+            if production.contains(QUALIFIED) || production.contains(CALL) {
+                users.push(rel.to_string());
+            }
+        }
+
+        for user in &users {
+            assert!(
+                listed.contains(user.as_str()),
+                "{user} builds recording paths but is missing from GUARDED_FILES — \
+                 the bare-join guard would not scan it"
+            );
+        }
+
+        // Check-face assertion: the scan must actually reach production
+        // files, otherwise the loop above would be vacuously green.
+        assert!(
+            users.len() >= 3,
+            "expected at least 3 production files to use the recording-path helpers, found {}",
+            users.len()
+        );
     }
 
     #[test]

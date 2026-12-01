@@ -325,6 +325,16 @@ pub(crate) fn soft_delete_files(base: &Path, filenames: &[String]) -> SoftDelete
         };
         let mut ok = true;
         let mut pair_moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // NOTE: `EXTENSIONS`'s doc says a third sidecar "would then be
+        // covered by all of those call sites at once" — that is only
+        // half true. This 2-element `zip` silently DROPS a third
+        // extension (the iterator is longer than the sidecar array), and
+        // `RecordingFiles` (in `recording_name.rs`) would need a third
+        // field to carry the third resolved path as well. A third sidecar
+        // therefore requires extending BOTH `EXTENSIONS` and
+        // `RecordingFiles` (plus every call site that destructures it) —
+        // not just `EXTENSIONS`. Not implemented in this batch: the
+        // contract below stays a two-file pair.
         for (ext, orig) in EXTENSIONS
             .iter()
             .copied()
