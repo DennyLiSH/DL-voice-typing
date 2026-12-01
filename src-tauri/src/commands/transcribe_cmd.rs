@@ -1,12 +1,13 @@
 //! Transcribe window commands (record-only mode).
 //!
-//! Five commands per the API contract: `open_transcribe_window`,
+//! Six commands per the API contract: `open_transcribe_window`,
 //! `transcribe_recording`, `cancel_transcription`, `get_recording_segments`,
-//! `inject_transcript_text`. `PendingTranscribe` owns the take-once target
-//! HWND and the in-flight cancellation token. Long-running work (Whisper,
-//! LLM, clipboard injection) runs in `spawn_blocking`; user-facing outcomes
-//! are delivered as `transcription-*` events, while setup-time failures
-//! (validation, paths, re-entry) return `CommandError`.
+//! `get_inject_target`, `inject_transcript_text`. `PendingTranscribe` owns
+//! the take-once target HWND and the in-flight cancellation token.
+//! Long-running work (Whisper, LLM, clipboard injection) runs in
+//! `spawn_blocking`; user-facing outcomes are delivered as
+//! `transcription-*` events, while setup-time failures (validation, paths,
+//! re-entry) return `CommandError`.
 
 use crate::commands::delivery_controller::{InjectError, WIN32_FOCUS_OPS};
 use crate::commands::pipeline_state::PipelineState;
