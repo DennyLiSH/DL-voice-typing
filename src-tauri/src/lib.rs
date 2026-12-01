@@ -626,10 +626,10 @@ mod tests {
 
     mod data_management_test;
     mod delivery_controller_test;
-    mod pipeline_integration_test;
-    mod pipeline_lifecycle_test;
-    mod pipeline_test;
+    mod mocks_test;
+    mod pipeline_state_verbs_test;
     mod recording_session_test;
+    mod state_machine_test;
 
     /// Startup-order ratchet (Round 6 P8 Task 2): include_str! scrapes
     /// lib.rs's own source and asserts the setup call anchors' byte

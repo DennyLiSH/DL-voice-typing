@@ -1,5 +1,7 @@
-//! E2E pipeline tests exercising the full hotkey→transcription→injection
-//! state machine using MockEngine, without Tauri/Win32/audio dependencies.
+//! State machine tests: StateTag transition sequences for every pipeline
+//! path (direct inject, review, LLM, realtime variants, cancel/reset),
+//! MockEngine transcription, and PipelineMode derivation — no
+//! PipelineState/RecordingSession/Tauri/Win32/audio involved.
 
 use crate::config::{AppConfig, PipelineMode};
 use crate::speech::SpeechEngine;

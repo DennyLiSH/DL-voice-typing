@@ -1,5 +1,7 @@
-//! Full lifecycle integration tests using all mock components.
-//! Exercises the pipeline functions through complete state machine transitions.
+//! PipelineState verb-sequence tests: full state lifecycles (classic
+//! direct/review, LLM, cancel, realtime review, reset-from-any-state)
+//! driven through the sm_* verb layer on an all-mock TestComponents
+//! assembly.
 
 use crate::audio::MockAudioCapture;
 use crate::clipboard::MockClipboard;

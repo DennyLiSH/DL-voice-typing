@@ -1,8 +1,8 @@
-//! Integration tests using mock PipelineState components.
-//!
-//! These tests verify mock component interactions and EventEmitter abstraction,
-//! without constructing a full PipelineState (which would pull in TauriWindowController
-//! and its win32 DLL dependencies at link time).
+//! Self-tests for the mock components (MockEngine, MockClipboard,
+//! MockCorrector, MockAudioCapture, MockEmitter) plus smoke tests that
+//! combine them with the state machine / ConfigCache. No full PipelineState
+//! is constructed here — that would pull in TauriWindowController and its
+//! win32 DLL dependencies at link time.
 
 use crate::audio::{AudioCaptureProvider, MockAudioCapture};
 use crate::clipboard::{ClipboardProvider, MockClipboard};
@@ -111,14 +111,21 @@ fn test_emitter_records_events() {
 
 #[test]
 fn test_emitter_trait_object_dispatch() {
-    let emitter: Arc<dyn EventEmitter> = Arc::new(MockEmitter::new());
-    emitter.emit("injection-complete", serde_json::Value::Null);
-    emitter.emit("speech-error", serde_json::json!("test error"));
+    // Two handles share one MockEmitter: one is erased to the trait object
+    // (the dispatch under test — Arc<dyn EventEmitter> cannot be downcast
+    // back to the concrete type), the other keeps the concrete type so the
+    // recorded events can be read back.
+    let emitter = Arc::new(MockEmitter::new());
+    let dyn_emitter: Arc<dyn EventEmitter> = emitter.clone();
+    dyn_emitter.emit("injection-complete", serde_json::Value::Null);
+    dyn_emitter.emit("speech-error", serde_json::json!("test error"));
 
-    // Verify via raw pointer downcast (Arc<dyn EventEmitter> doesn't support downcast).
-    let emitter_ref: &dyn EventEmitter = &*emitter;
-    let raw = emitter_ref as *const dyn EventEmitter;
-    let _ = raw; // Pointer is valid — trait object dispatch succeeded.
+    let events = emitter.take_events();
+    assert_eq!(events.len(), 2, "expected both events, got {events:?}");
+    assert_eq!(events[0].0, "injection-complete");
+    assert_eq!(events[0].1, serde_json::Value::Null);
+    assert_eq!(events[1].0, "speech-error");
+    assert_eq!(events[1].1, serde_json::json!("test error"));
 }
 
 /// The `on_event` hook must be re-entrant: a hook that calls `emit` again
