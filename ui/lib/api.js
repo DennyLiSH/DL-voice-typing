@@ -10,20 +10,54 @@
 // should NOT be reported (e.g., log_frontend_error itself — prevents
 // infinite recursion; cancel_download — see Task 3 Step 5).
 //
-// Access pattern: window.__TAURI__.core (matches ui/settings-form.js:5
-// and all other existing ui/*.js files; @tauri-apps/api npm package is
-// NOT installed in this repo).
+// Access pattern: window.__TAURI__.core — resolved at CALL time, never
+// captured at module load. A missing or half-injected global therefore
+// degrades a single call (warn + reject) instead of crashing every
+// module that imports this one, far from the symptom; the guard shape
+// mirrors ui/lib/events.js's call-time listen resolution.
+// (@tauri-apps/api npm package is NOT installed in this repo.)
 
 import { errorMessage } from './errors.js';
 
-const { invoke } = window.__TAURI__.core;
+const INVOKE_UNAVAILABLE_MESSAGE = '[api] __TAURI__.core.invoke unavailable';
 
 /**
- * Re-exported raw invoke for fire-and-forget scenarios.
+ * Resolve the Tauri invoke function.
+ *
+ * Read at CALL time — never at module load — so a missing or
+ * half-injected global can only degrade the call, not crash the
+ * module that imports this one.
+ *
+ * @returns {Function | undefined} the invoke function, if available
+ */
+function resolveInvoke() {
+    return window.__TAURI__?.core?.invoke;
+}
+
+/**
+ * Invoke a Tauri command without the error-forwarding wrapper.
+ *
  * Use this for: log_frontend_error itself, cancel_download (silent cancel path),
  * or any call whose failure is silently ignored by design.
+ *
+ * A missing __TAURI__ global is reported, never hidden: the call warns
+ * once and rejects, because a caller that awaits a return value must
+ * see the failure rather than a silent no-op.
+ *
+ * @param {string} cmd - Command name
+ * @param {...unknown} args - Arguments forwarded verbatim to the invoke
+ * @returns {Promise<unknown>}
  */
-export const rawInvoke = invoke;
+export function rawInvoke(cmd, ...args) {
+    const invokeFn = resolveInvoke();
+    if (!invokeFn) {
+        // Command name only — the arguments may carry credentials
+        // (API keys) and must not reach the console or the error text.
+        console.warn(`${INVOKE_UNAVAILABLE_MESSAGE}: ${cmd}`);
+        return Promise.reject(new Error(INVOKE_UNAVAILABLE_MESSAGE));
+    }
+    return invokeFn(cmd, ...args);
+}
 
 /**
  * Report an error to the backend tracing log. Returns a Promise that
@@ -64,7 +98,7 @@ export function reportError(e, context) {
 export async function call(cmd, args = {}, context) {
     const ctx = context ?? cmd;
     try {
-        return await invoke(cmd, args);
+        return await rawInvoke(cmd, args);
     } catch (e) {
         reportError(e, ctx);
         throw e;

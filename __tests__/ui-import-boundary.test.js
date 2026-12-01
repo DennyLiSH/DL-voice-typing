@@ -26,4 +26,25 @@ describe('ui/ import boundary contract', () => {
         }
         expect(violations).toEqual([]);
     });
+
+    it('no ui/*.js destructures window.__TAURI__ at module load', () => {
+        // A module-level destructure (`const { invoke } = window.__TAURI__.core`)
+        // evaluates while the module is being imported: if the global is
+        // missing or half-injected, the TypeError kills every importer and
+        // the stack trace points at a file none of them mentioned. The
+        // call-time guarded form (`window.__TAURI__?.core?.invoke`) is the
+        // only acceptable shape — it degrades one call, not the module.
+        const violations = [];
+        const re = /const\s*\{[^}]*\}\s*=\s*window\.__TAURI__/g;
+        const files = listJsFiles(UI_DIR);
+        // Check-face: an empty file list would make the zero-violation
+        // assertion vacuously true (a moved UI_DIR would silently pass).
+        expect(files.length).toBeGreaterThan(0);
+        for (const file of files) {
+            const src = readFileSync(file, 'utf8');
+            for (const m of src.matchAll(re))
+                violations.push(`${file}: ${m[0]}`);
+        }
+        expect(violations).toEqual([]);
+    });
 });
