@@ -824,8 +824,8 @@ fn recover_clears_review_state_and_hides_review_window() {
 //
 // Drive run_pipeline / run_realtime_fast_path with a cancelled token and
 // verify the pipeline bails at each gate WITHOUT injecting text or emitting
-// `speech-error`. Ownership contract: the hook thread (cancel_active_pipeline,
-// simulated by esc_cancel) resets the state machine, hides windows, and
+// `speech-error`. Ownership contract: the hook thread (cancel_active_pipeline)
+// resets the state machine, hides windows, and
 // drains the token slot BEFORE the gates fire — the gates themselves only
 // log and return. The restarted-session tests below pin why: a gate-side
 // reset would kill a NEW session started during the LLM/Whisper window.
@@ -893,13 +893,16 @@ async fn cancel_after_llm_drops_result_no_injection_no_review() {
     let policy = SessionPolicy::from_config(&config(false, false, true));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Pre-arm the cancel slot so esc_cancel flips + drains this exact token.
+    // Pre-arm the cancel slot so cancel_active_pipeline flips + drains this exact token.
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
         rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "transcription-complete" {
-                esc_cancel(&ps);
+                assert!(
+                    ps.cancel_active_pipeline(),
+                    "hook-thread cancel must succeed"
+                );
             }
         }));
     }
@@ -951,13 +954,16 @@ async fn cancel_before_delivery_skips_both_review_and_inject() {
     let policy = SessionPolicy::from_config(&config(false, true, true));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Pre-arm the cancel slot so esc_cancel flips + drains this exact token.
+    // Pre-arm the cancel slot so cancel_active_pipeline flips + drains this exact token.
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
         rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
-                esc_cancel(&ps);
+                assert!(
+                    ps.cancel_active_pipeline(),
+                    "hook-thread cancel must succeed"
+                );
             }
         }));
     }
@@ -1019,13 +1025,16 @@ async fn cancel_during_fast_path_skips_injection() {
     let policy = SessionPolicy::from_config(&config(true, false, true));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Pre-arm the cancel slot so esc_cancel flips + drains this exact token.
+    // Pre-arm the cancel slot so cancel_active_pipeline flips + drains this exact token.
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
         rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
-                esc_cancel(&ps);
+                assert!(
+                    ps.cancel_active_pipeline(),
+                    "hook-thread cancel must succeed"
+                );
             }
         }));
     }
@@ -1065,29 +1074,17 @@ async fn cancel_during_fast_path_skips_injection() {
 // to the new session. A gate-side reset silently kills the second recording.
 // ---------------------------------------------------------------------------
 
-/// What the hook thread does on Esc (cancel_active_pipeline), minus the
-/// `pipeline-cancelled` emit — MockEmitter fires test hooks while holding
-/// its `on_event` lock, so re-entering `emit` from inside would deadlock.
-/// The emit is the ONLY divergence: guard, token flip, and hide_overlays
-/// mirror the production method exactly.
-fn esc_cancel(ps: &crate::commands::pipeline_state::PipelineState) {
-    assert!(
-        ps.sm_cancel_transcribing_or_llm(),
-        "hook-thread cancel must succeed (pipeline is in a cancellable phase)"
-    );
-    if let Some(token) = ps.take_cancel_token() {
-        token.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    ps.hide_overlays();
-}
-
-/// `esc_cancel` plus the user immediately re-pressing the hotkey
-/// (Idle → Recording) — the P0 race precondition.
+/// The production Esc-cancel entrypoint (`cancel_active_pipeline`) plus the
+/// user immediately re-pressing the hotkey (Idle → Recording) — the P0 race
+/// precondition.
 fn esc_then_repress(
     ps: &crate::commands::pipeline_state::PipelineState,
     sm: &Arc<Mutex<StateMachine>>,
 ) {
-    esc_cancel(ps);
+    assert!(
+        ps.cancel_active_pipeline(),
+        "hook-thread cancel must succeed"
+    );
     sm.lock().unwrap().start_recording().unwrap();
 }
 
