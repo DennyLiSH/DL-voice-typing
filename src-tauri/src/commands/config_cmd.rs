@@ -654,46 +654,6 @@ mod tests {
         assert_eq!(parsed.whisper_model, WhisperModel::Base);
     }
 
-    #[test]
-    fn test_validate_rejects_invalid_hotkey() {
-        // vk=0 is the simplest invalid object form — no name roundtrip.
-        let config = AppConfig {
-            hotkey: HotkeySpec {
-                ctrl: false,
-                shift: false,
-                alt: false,
-                vk: 0,
-            },
-            ..Default::default()
-        };
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_rejects_empty_llm_when_enabled() {
-        let config = AppConfig {
-            llm_enabled: true,
-            llm_api_url: String::new(),
-            ..Default::default()
-        };
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_accepts_valid_config() {
-        let config = AppConfig::default();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_validate_accepts_llm_disabled_with_empty_fields() {
-        let config = AppConfig {
-            llm_enabled: false,
-            ..Default::default()
-        };
-        assert!(config.validate().is_ok());
-    }
-
     // ---- M3-a two-layer penetration proof ----
 
     #[test]

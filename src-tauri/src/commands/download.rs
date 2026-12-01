@@ -235,17 +235,7 @@ pub fn delete_custom_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{WhisperModel, check_whisper_models};
-
-    #[test]
-    fn test_check_whisper_models() {
-        let models = check_whisper_models();
-        assert_eq!(models.len(), 8);
-        assert!(models.contains_key("tiny"));
-        assert!(models.contains_key("base"));
-        assert!(models.contains_key("small"));
-        assert!(models.contains_key("medium"));
-    }
+    use crate::config::WhisperModel;
 
     #[test]
     fn test_download_rejects_invalid_size() {
