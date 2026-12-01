@@ -190,6 +190,46 @@ struct DirectInject<'a> {
     site_label: &'static str,
 }
 
+/// Which delivery path the request takes.
+#[derive(Clone, Copy)]
+pub(crate) enum DeliveryRoute {
+    Review,
+    Direct,
+}
+
+impl DeliveryRoute {
+    /// Short label for log lines. The enum deliberately has no `Debug`
+    /// derive (see the `delivery_request_does_not_derive_debug` guard), so
+    /// the route is logged via this label instead of `{:?}`.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// The single request shape for the delivery entry point.
+///
+/// Deliberately has no `Debug` derive: it aggregates the user's full
+/// transcription, so a `{:?}` would spill speech content into logs. The
+/// `delivery_request_does_not_derive_debug` guard in
+/// `src/tests/delivery_controller_test.rs` pins this.
+pub(crate) struct DeliveryRequest<'a> {
+    pub(crate) route: DeliveryRoute,
+    /// The final delivery text (after LLM correction and punctuation
+    /// normalization) — what gets pasted or shown in the review window.
+    pub(crate) text: String,
+    /// The raw transcription (before correction) — persisted into the
+    /// data-saving JSON as `transcription` (carried inside the delivery
+    /// layer as `ReviewData::raw_transcription`).
+    pub(crate) transcription: String,
+    pub(crate) save_result: Option<SaveResult>,
+    pub(crate) policy: &'a SessionPolicy,
+    pub(crate) perf: PerfMetrics,
+    pub(crate) press_timer: PerfTimer,
+}
+
 impl DeliveryController {
     pub(crate) fn new(
         emitter: Arc<dyn EventEmitter>,
@@ -207,27 +247,46 @@ impl DeliveryController {
     }
 
     // -------------------------------------------------------------------------
+    // Single delivery entry
+    // -------------------------------------------------------------------------
+
+    /// The single entry point for post-transcription delivery.
+    ///
+    /// Dispatch is by `request.route`; the LLM-vs-direct state transition is
+    /// always derived from `request.policy.llm_enabled` — there is no second
+    /// source of truth for it.
+    pub(crate) async fn deliver(&self, ps: &PipelineState, request: DeliveryRequest<'_>) {
+        match request.route {
+            DeliveryRoute::Direct => self.inject_direct(ps, request).await,
+            DeliveryRoute::Review => self.show_review(ps, request).await,
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Direct injection path
     // -------------------------------------------------------------------------
 
     /// Inject text directly and finish the cycle.
     ///
     /// Caller must have already stopped recording. This method transitions
-    /// `Transcribing -> Injecting` (or `LLMRefining -> Injecting` when
-    /// `llm_transition` is true), performs the clipboard paste, and returns to
+    /// `Transcribing -> Injecting` (or `LLMRefining -> Injecting` when the
+    /// policy enables the LLM), performs the clipboard paste, and returns to
     /// `Idle`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn inject_direct(
-        &self,
-        ps: &PipelineState,
-        text: String,
-        transcription: String,
-        save_result: Option<SaveResult>,
-        policy: &SessionPolicy,
-        perf: &mut PerfMetrics,
-        press_timer: PerfTimer,
-        llm_transition: bool,
-    ) {
+    async fn inject_direct(&self, ps: &PipelineState, request: DeliveryRequest<'_>) {
+        let DeliveryRequest {
+            text,
+            transcription,
+            save_result,
+            policy,
+            mut perf,
+            press_timer,
+            // Named ignore: when DeliveryRequest gains a field, this
+            // exhaustive destructure stops compiling and forces an explicit
+            // wiring decision here instead of silently dropping it on both
+            // delivery paths.
+            route: _,
+        } = request;
+        let llm_transition = policy.llm_enabled;
         let transitioned = if llm_transition {
             ps.sm_llm_to_injecting()
         } else {
@@ -247,7 +306,7 @@ impl DeliveryController {
             transcription,
             save_result,
             policy,
-            perf,
+            perf: &mut perf,
             press_timer,
             review_ui_active: false,
             site_label: "inject_direct",
@@ -263,21 +322,24 @@ impl DeliveryController {
     /// subsequent confirm/cancel call.
     ///
     /// If the review window cannot be shown, falls back to direct injection.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn show_review(
-        &self,
-        ps: &PipelineState,
-        final_text: String,
-        transcription: String,
-        save_result: Option<SaveResult>,
-        policy: &SessionPolicy,
-        mut perf: PerfMetrics,
-        press_timer: PerfTimer,
-        llm_transition: bool,
-    ) {
+    async fn show_review(&self, ps: &PipelineState, request: DeliveryRequest<'_>) {
+        let DeliveryRequest {
+            text,
+            transcription,
+            save_result,
+            policy,
+            mut perf,
+            press_timer,
+            // Named ignore: when DeliveryRequest gains a field, this
+            // exhaustive destructure stops compiling and forces an explicit
+            // wiring decision here instead of silently dropping it on both
+            // delivery paths.
+            route: _,
+        } = request;
+        let llm_transition = policy.llm_enabled;
         info!(
             "show_review: ENTER ({} chars, llm_transition={})",
-            final_text.len(),
+            text.len(),
             llm_transition
         );
 
@@ -308,7 +370,7 @@ impl DeliveryController {
         if was_shown_on_press {
             info!(
                 "show_review: was_shown_on_press=true, final_text={} chars",
-                final_text.len()
+                text.len()
             );
 
             // Migrate foreground ownership from PendingReview to DeliveryController.
@@ -317,21 +379,14 @@ impl DeliveryController {
             }
 
             // Push the final transcription into the already-visible textarea.
-            if self.window_controller.set_review_text(&final_text) {
-                info!(
-                    "show_review: set final text OK ({} chars)",
-                    final_text.len()
-                );
+            if self.window_controller.set_review_text(&text) {
+                info!("show_review: set final text OK ({} chars)", text.len());
             } else {
                 warn!("show_review: get_webview_window('review') returned None");
             }
 
-            let review_data = build_review_data(
-                &save_result,
-                &transcription,
-                &final_text,
-                policy.llm_enabled,
-            );
+            let review_data =
+                build_review_data(&save_result, &transcription, &text, policy.llm_enabled);
             self.store_context(review_data, perf, press_timer);
             return;
         }
@@ -349,20 +404,13 @@ impl DeliveryController {
         // next RealtimeReview session's on-press show, which fetches the slot
         // via get_review_text without storing first — the Classic path always
         // overwrites the slot before show, so it can never see residue).
-        ps.review().store_text(final_text.clone());
-        debug!(
-            "show_review: stored pending text ({} chars)",
-            final_text.len()
-        );
+        ps.review().store_text(text.clone());
+        debug!("show_review: stored pending text ({} chars)", text.len());
 
         if self.window_controller.show_review_near_caret() {
             debug!("show_review: window shown, review-show emitted");
-            let review_data = build_review_data(
-                &save_result,
-                &transcription,
-                &final_text,
-                policy.llm_enabled,
-            );
+            let review_data =
+                build_review_data(&save_result, &transcription, &text, policy.llm_enabled);
             self.store_context(review_data, perf, press_timer);
         } else {
             warn!("show_review: review window not found. Falling back to direct injection.");
@@ -373,7 +421,7 @@ impl DeliveryController {
             ps.sm_reviewing_to_injecting();
             self.inject_via_finish(DirectInject {
                 ps,
-                text: final_text,
+                text,
                 transcription,
                 save_result,
                 policy,
@@ -663,7 +711,7 @@ impl DeliveryController {
             foreground_hwnd,
             review_data,
             perf: ctx_perf,
-            ..
+            press_timer: _ctx_press_timer,
         } = ctx;
         debug!(target: "delivery", "finish({site_label}): entered");
 

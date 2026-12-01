@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
+use super::delivery_controller::{DeliveryRequest, DeliveryRoute};
 use super::pipeline_state::{CancelGate, CancelGuard, PipelineState};
 
 /// User-facing payload for the `speech-error` not-ready branch, routed by
@@ -760,12 +761,6 @@ enum SaveForDelivery {
     Background(tokio::task::JoinHandle<Option<crate::data_saving::SaveResult>>),
 }
 
-/// Which DeliveryController entry the tail hands off to.
-enum DeliveryRoute {
-    Review,
-    Direct,
-}
-
 /// Shared delivery tail: LLM refine -> punctuation normalize -> resolve
 /// save -> final cancel gate -> DeliveryController handoff. The ~40-line
 /// tail previously lived twice (run_pipeline / run_realtime_fast_path)
@@ -816,44 +811,25 @@ async fn refine_and_deliver(
         return;
     }
 
-    match route {
-        DeliveryRoute::Review => {
-            info!(
-                "refine_and_deliver: DeliveryController::show_review ({} chars)",
-                final_text.len()
-            );
-            ps.delivery()
-                .show_review(
-                    ps,
-                    final_text,
-                    transcription,
-                    save_result,
-                    policy,
-                    perf,
-                    press_timer,
-                    policy.llm_enabled,
-                )
-                .await;
-        }
-        DeliveryRoute::Direct => {
-            info!(
-                "refine_and_deliver: DeliveryController::inject_direct ({} chars)",
-                final_text.len()
-            );
-            ps.delivery()
-                .inject_direct(
-                    ps,
-                    final_text,
-                    transcription,
-                    save_result,
-                    policy,
-                    &mut perf,
-                    press_timer,
-                    policy.llm_enabled,
-                )
-                .await;
-        }
-    }
+    info!(
+        "refine_and_deliver: DeliveryController::deliver ({} chars, route={})",
+        final_text.len(),
+        route.label()
+    );
+    ps.delivery()
+        .deliver(
+            ps,
+            DeliveryRequest {
+                route,
+                text: final_text,
+                transcription,
+                save_result,
+                policy,
+                perf,
+                press_timer,
+            },
+        )
+        .await;
 }
 
 /// Replace ASCII comma/period with full-width Chinese equivalents when

@@ -20,7 +20,9 @@ use crate::state::{StateMachine, StateTag};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::commands::delivery_controller::{FocusOps, InjectError, TakenContext};
+use crate::commands::delivery_controller::{
+    DeliveryRequest, DeliveryRoute, FocusOps, InjectError, TakenContext,
+};
 
 fn build_ps() -> (PipelineState, Arc<MockEmitter>) {
     build_ps_with_clipboard(Arc::new(MockClipboard::new()))
@@ -81,19 +83,21 @@ async fn test_inject_direct_succeeds() {
     // inject_direct's entry transition moves Transcribing -> Injecting, so the
     // state must be Transcribing (not pre-advanced to Injecting) when called.
     to_transcribing(&ps);
-    let mut perf = crate::perf::PerfMetrics::new(0);
+    let perf = crate::perf::PerfMetrics::new(0);
     let policy = build_policy();
 
     ps.delivery()
-        .inject_direct(
+        .deliver(
             &ps,
-            "hello world".to_string(),
-            "hello world".to_string(),
-            None,
-            &policy,
-            &mut perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Direct,
+                text: "hello world".to_string(),
+                transcription: "hello world".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -110,15 +114,17 @@ async fn test_show_review_enters_reviewing() {
     let policy = build_policy();
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "review me".to_string(),
-            "review me".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "review me".to_string(),
+                transcription: "review me".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -143,15 +149,17 @@ async fn test_show_review_fallback_injects_when_window_missing() {
         .build();
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "fallback text".to_string(),
-            "fallback text".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "fallback text".to_string(),
+                transcription: "fallback text".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -178,15 +186,17 @@ async fn show_review_fallback_clears_context() {
         .build();
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "fallback text".to_string(),
-            "fallback text".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "fallback text".to_string(),
+                transcription: "fallback text".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -310,19 +320,21 @@ async fn test_clipboard_restore_on_inject_failure() {
         .with_clipboard(failing_clipboard)
         .build();
 
-    let mut perf = crate::perf::PerfMetrics::new(0);
+    let perf = crate::perf::PerfMetrics::new(0);
     let policy = build_policy();
     ps_with_failing
         .delivery()
-        .inject_direct(
+        .deliver(
             &ps_with_failing,
-            "hello".to_string(),
-            "hello".to_string(),
-            None,
-            &policy,
-            &mut perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Direct,
+                text: "hello".to_string(),
+                transcription: "hello".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -490,15 +502,17 @@ async fn confirm_review_error_branch_restores_focus() {
     let policy = build_policy();
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "review me".to_string(),
-            "review me".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "review me".to_string(),
+                transcription: "review me".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -563,7 +577,12 @@ async fn confirm_inject_failure_asserts_full_failure_recipe() {
     // A real recording JSON so "no JSON update" is observable: if the Failure
     // arm wrongly ran update_json_deliver/update_json_cancel, the file would
     // be rewritten (set_transcription_result is load → mutate → atomic write).
-    let dir = std::env::temp_dir().join("dl-voice-typing-test-dc-failure-no-json");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "dl-voice-typing-test-dc-failure-no-json-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let json_path = dir.join("failure-recipe.json");
     std::fs::write(&json_path, "{\"dropped_blocks\":0}").expect("write metadata fixture");
@@ -586,15 +605,17 @@ async fn confirm_inject_failure_asserts_full_failure_recipe() {
     });
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "review me".to_string(),
-            "raw transcription".to_string(),
-            save_result,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "review me".to_string(),
+                transcription: "raw transcription".to_string(),
+                save_result,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
     assert_eq!(ps.sm_state(), Some(StateTag::Reviewing));
@@ -686,15 +707,17 @@ async fn populate_context_via_show_review(ps: &PipelineState) {
     let perf = crate::perf::PerfMetrics::new(0);
     let policy = build_policy();
     ps.delivery()
-        .show_review(
+        .deliver(
             ps,
-            "review me".to_string(),
-            "review me".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "review me".to_string(),
+                transcription: "review me".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
     // Sanity: show_review entered Reviewing and populated context.
@@ -714,15 +737,17 @@ async fn populate_context_via_show_review(ps: &PipelineState) {
     to_transcribing(ps);
     let perf = crate::perf::PerfMetrics::new(0);
     ps.delivery()
-        .show_review(
+        .deliver(
             ps,
-            "review me".to_string(),
-            "review me".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "review me".to_string(),
+                transcription: "review me".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 }
@@ -864,19 +889,21 @@ async fn inject_direct_aborts_when_entry_transition_fails() {
     // return false because the state machine is not in Transcribing.
     assert_eq!(ps.sm_state(), Some(StateTag::Idle));
 
-    let mut perf = crate::perf::PerfMetrics::new(0);
+    let perf = crate::perf::PerfMetrics::new(0);
     let policy = build_policy();
 
     ps.delivery()
-        .inject_direct(
+        .deliver(
             &ps,
-            "hello".to_string(),
-            "hello".to_string(),
-            None,
-            &policy,
-            &mut perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Direct,
+                text: "hello".to_string(),
+                transcription: "hello".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -903,15 +930,17 @@ async fn show_review_aborts_when_entry_transition_fails() {
     let policy = build_policy();
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "hello".to_string(),
-            "hello".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "hello".to_string(),
+                transcription: "hello".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -1109,15 +1138,17 @@ async fn show_review_was_shown_on_press_branch_stores_context_no_inject() {
     });
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "final text".to_string(),
-            "raw transcription".to_string(),
-            save_result,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "final text".to_string(),
+                transcription: "raw transcription".to_string(),
+                save_result,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -1141,8 +1172,11 @@ async fn show_review_was_shown_on_press_branch_stores_context_no_inject() {
         None,
         "show_review must not store final text when the window is already visible"
     );
-    // store_context populated. DeliveryContext.context is private; field name is
-    // `data_saving` (not `review_data`). Use take_context() to inspect.
+    // store_context populated. The storage side (`DeliveryContext`) is private;
+    // its field is `data_saving` (holding a `ReviewData`). `take_context()`
+    // returns a `TakenContext`, whose corresponding field is named
+    // `review_data` — the local below binds it as `data_saving` to keep the
+    // storage-side name in view. Use take_context() to inspect.
     // show_review builds ReviewData from save_result via Option::map, so
     // with save_result=Some(...) the stored data_saving must be Some(...).
     let TakenContext {
@@ -1189,15 +1223,17 @@ async fn review_text_slot_stays_empty_when_shown_on_press() {
     });
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "final text".to_string(),
-            "raw transcription".to_string(),
-            save_result,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "final text".to_string(),
+                transcription: "raw transcription".to_string(),
+                save_result,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
 
@@ -1420,15 +1456,17 @@ async fn was_shown_on_press_confirm_clears_context_and_resets_flag() {
     ps.review().set_shown_on_press(true);
 
     ps.delivery()
-        .show_review(
+        .deliver(
             &ps,
-            "text".to_string(),
-            "text".to_string(),
-            None,
-            &policy,
-            perf,
-            PerfTimer::start(),
-            false,
+            DeliveryRequest {
+                route: DeliveryRoute::Review,
+                text: "text".to_string(),
+                transcription: "text".to_string(),
+                save_result: None,
+                policy: &policy,
+                perf,
+                press_timer: PerfTimer::start(),
+            },
         )
         .await;
     assert_eq!(ps.sm_state(), Some(StateTag::Reviewing));
@@ -1451,4 +1489,56 @@ async fn was_shown_on_press_confirm_clears_context_and_resets_flag() {
     assert!(!ps.review().was_shown_on_press());
     let names = event_names(&emitter);
     assert!(names.contains(&"injection-complete".to_string()));
+}
+
+/// DeliveryRequest aggregates the user's full transcription, so it must
+/// never gain a Debug implementation in any form (a `{:?}` would spill
+/// speech into logs). The pin covers the whole production region of
+/// delivery_controller.rs (also covering DirectInject and DeliveryRoute)
+/// across every form a Debug impl can take: plain or path-qualified
+/// derive items, cfg_attr-wrapped derives, and hand-written Debug impls.
+#[test]
+fn delivery_request_does_not_derive_debug() {
+    let sources = crate::tests::scrape::rs_sources();
+    let (path, src) = sources
+        .iter()
+        .find(|(p, _)| p == "src/commands/delivery_controller.rs")
+        .expect("delivery_controller.rs must appear in rs_sources()");
+    let production = crate::tests::scrape::production_region(src);
+    let stripped = crate::tests::scrape::strip_line_comments(production);
+
+    // No hand-written Debug impls (`impl Debug for X` in any path spelling
+    // contains this substring).
+    assert!(
+        !stripped.contains("Debug for"),
+        "{path}: production code must not hand-write a Debug impl — \
+         DeliveryRequest aggregates the user's full transcription"
+    );
+
+    // Every derive list — a plain attribute or one wrapped in cfg_attr —
+    // must stay free of Debug, including path-qualified spellings.
+    let mut rest = stripped.as_str();
+    let mut seen = 0;
+    while let Some(idx) = rest.find("derive(") {
+        let after = &rest[idx + "derive(".len()..];
+        let end = after.find(')').expect("a derive list must close with ')'");
+        let args = &after[..end];
+        assert!(
+            !args
+                .split(',')
+                .any(|a| a.trim() == "Debug" || a.trim().ends_with("::Debug")),
+            "{path}: production code must not derive Debug in any form (found a \
+             derive list [{args}]) — DeliveryRequest aggregates the user's full \
+             transcription"
+        );
+        seen += 1;
+        rest = &after[end..];
+    }
+    // Check-surface evidence: the scan must actually visit derive lists
+    // (DeliveryRoute's Clone+Copy attribute guarantees at least one) — a
+    // zero-hit scan would make the loop above vacuously green.
+    assert!(
+        seen >= 1,
+        "{path}: the scan saw zero derive lists — the guard is vacuous"
+    );
 }
