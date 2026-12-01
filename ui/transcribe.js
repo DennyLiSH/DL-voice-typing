@@ -209,6 +209,17 @@ function clearDetail() {
     if (placeholder) placeholder.hidden = false;
 }
 
+// Map a get_recording_segments response into the shared state fields.
+// Both the initial load (selectRecording) and the post-transcription
+// re-read (reloadSelectedDetail) apply the same mapping — one copy, so
+// the two paths cannot drift apart.
+function applySegmentsResponse(segs) {
+    state.segments = Array.isArray(segs.segments) ? segs.segments : [];
+    state.durationMs = segs.duration_ms || 0;
+    state.status = segs.transcription_status || 'pending';
+    state.droppedBlocks = segs.dropped_blocks || 0;
+}
+
 async function selectRecording(filename) {
     // Unified entry guard (BC(C5)#1): no switching while any op is in flight.
     if (!controller.canSelect()) return;
@@ -239,10 +250,7 @@ async function selectRecording(filename) {
         ]);
         // Stale guard: selection cleared/changed while loading.
         if (!controller.isSelected(filename)) return;
-        state.segments = Array.isArray(segs.segments) ? segs.segments : [];
-        state.durationMs = segs.duration_ms || 0;
-        state.status = segs.transcription_status || 'pending';
-        state.droppedBlocks = segs.dropped_blocks || 0;
+        applySegmentsResponse(segs);
         renderDetail();
     } catch (e) {
         if (!controller.isSelected(filename)) return;
@@ -491,10 +499,7 @@ async function reloadSelectedDetail() {
         const segs = await call('get_recording_segments', {
             filename: selected,
         });
-        state.segments = Array.isArray(segs.segments) ? segs.segments : [];
-        state.durationMs = segs.duration_ms || 0;
-        state.status = segs.transcription_status || 'pending';
-        state.droppedBlocks = segs.dropped_blocks || 0;
+        applySegmentsResponse(segs);
         state.edits.clear();
         controller.clearEdits();
         renderDetail();
