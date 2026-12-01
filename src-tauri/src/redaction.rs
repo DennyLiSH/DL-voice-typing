@@ -153,7 +153,7 @@ fn redact_userinfo(s: &str) -> String {
 /// so names containing other punctuation (e.g. `api.key`) still reach the
 /// tokenizer, keeping this layer aligned with the detector and the
 /// frontend warn check.
-pub(crate) fn redact_query_credentials(s: &str) -> String {
+fn redact_query_credentials(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;

@@ -10,7 +10,6 @@ pub(crate) trait ReviewProvider: Send + Sync {
     /// Save the current foreground window handle.
     fn save_foreground(&self);
     /// Take and return the saved foreground window handle.
-    #[allow(dead_code)]
     fn take_foreground(&self) -> Option<isize>;
     /// Read the shown_on_press flag.
     fn was_shown_on_press(&self) -> bool;
