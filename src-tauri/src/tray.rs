@@ -192,7 +192,7 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn std::error::Er
                     .unwrap_or(0);
                 info!("Tray: undo mistouch discard batch {batch_id}");
                 let pending = app
-                    .state::<Arc<crate::commands::data_management_cmd::PendingDeletes>>()
+                    .state::<Arc<crate::recording_store::PendingDeletes>>()
                     .inner()
                     .clone();
                 if let Err(e) = pending.restore_with_id(batch_id) {

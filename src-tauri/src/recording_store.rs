@@ -1,0 +1,643 @@
+//! Recording store: locating, listing, soft-deleting, undoing and
+//! startup-sweeping the recording pairs on disk.
+//!
+//! The command layer (`commands::data_management_cmd`) keeps only the
+//! Tauri adapters; the storage logic lives here (Round 7 P6).
+
+use crate::error::CommandError;
+use crate::recording_name::{
+    EXTENSIONS, JSON_EXT, WAV_EXT, is_valid_stem, resolve_recording, sidecar_path,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// One recording entry returned to the frontend.
+#[derive(Serialize)]
+pub struct RecordingEntry {
+    /// Filename stem without extension, e.g. `2026-06-24_14-30-25`.
+    pub filename: String,
+    /// RFC3339 timestamp from JSON, or `None` if missing.
+    pub timestamp: Option<String>,
+    pub language: Option<String>,
+    pub whisper_model: Option<String>,
+    pub duration_seconds: Option<f32>,
+    pub transcription: Option<String>,
+    pub llm_corrected: Option<String>,
+    pub final_text: Option<String>,
+    /// "classic" | "record_only"; defaults to "classic" when JSON predates the field.
+    pub source: String,
+    /// "pending" | "done" | "failed"; `None` for classic recordings.
+    pub transcription_status: Option<String>,
+    /// Number of audio blocks dropped by backpressure (record-only only).
+    pub dropped_blocks: u64,
+    /// 0 indicates the `.wav` file is missing.
+    pub wav_size: u64,
+    pub json_size: u64,
+}
+
+#[derive(Serialize)]
+pub struct FailedDelete {
+    pub filename: String,
+    pub error: String,
+}
+
+// ---------------------------------------------------------------------------
+// Soft-delete + 5s undo (P2 用户控制权专项)
+// ---------------------------------------------------------------------------
+
+/// Directory under `data_saving_path` where pending (soft-deleted, undoable)
+/// files live until the 5-second window expires or the user clicks Undo.
+pub(crate) const PENDING_DIR: &str = ".dl_pending";
+
+/// How long the undo window stays open (seconds). User-facing copy is
+/// "5 秒内可撤销" — keep these two numbers aligned.
+pub(crate) const UNDO_WINDOW_SECS: u64 = 5;
+
+/// Per-batch undo state. One entry per soft-delete batch.
+pub(crate) struct PendingEntry {
+    /// `(orig_path, pending_path)` pairs — wav + json for each stem.
+    /// All paths were validated through `recording_name::is_valid_stem` + `resolve_recording`
+    /// before insertion, so they are guaranteed to live under the user's
+    /// `data_saving_path`.
+    pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
+    /// Fires (from the finalize path ONLY, on whichever thread finalizes)
+    /// when this batch is permanently deleted. A restore consumes the
+    /// entry first and never fires it — a restored batch must not be
+    /// reported as permanently deleted.
+    pub(crate) on_finalize: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+/// Process-wide registry of pending soft-delete batches. The 5-second
+/// timer is a detached `std::thread` per batch (no `tokio::time` feature
+/// dependency) — the thread holds an `Arc<Self>` clone and uses
+/// `take_entry` to ensure the timer vs. restore paths are serialized
+/// through the inner mutex. `take-once` means the entry is consumed
+/// exactly once, by whichever path fires first.
+pub struct PendingDeletes {
+    inner: Mutex<HashMap<u64, PendingEntry>>,
+    next_id: AtomicU64,
+}
+
+impl Default for PendingDeletes {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+}
+
+/// Report returned from `restore_with_id`. Serialized to the frontend so
+/// the undo toast can tell the user when a restore was PARTIAL (failed > 0
+/// means some recordings could not be fully moved back and their remaining
+/// files stay in pending until the startup sweep removes them). Counts are
+/// in RECORDINGS (stems) — the same unit as `SoftDeleteBatch::moved`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RestoreReport {
+    pub restored: u32,
+    pub failed: u32,
+}
+
+impl PendingDeletes {
+    /// Schedule a soft-delete batch: insert the entry, spawn a detached
+    /// `std::thread` that sleeps `UNDO_WINDOW_SECS` and then finalizes.
+    /// The returned id is the undo handle.
+    ///
+    /// `on_finalize` fires (from whichever thread finalizes) only when the
+    /// finalize path actually consumed the entry — restore wins the take-once
+    /// race and never fires it.
+    pub(crate) fn schedule_with_finalize(
+        self: &Arc<Self>,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        on_finalize: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        match crate::util::lock_mutex(&self.inner, "PendingDeletes::schedule") {
+            Some(mut guard) => {
+                guard.insert(
+                    id,
+                    PendingEntry {
+                        pairs: pairs.clone(),
+                        on_finalize: on_finalize.clone(),
+                    },
+                );
+            }
+            // Lock poisoned: the entry is NOT registered, so the undo toast's
+            // 撤销 click will surface an unknown-id error and the pending
+            // files are left for the startup sweep. Log loudly rather than
+            // silently returning an unusable undo handle.
+            None => {
+                warn!(
+                    target: "data",
+                    id,
+                    files = pairs.len(),
+                    "PendingDeletes lock poisoned; batch registered WITHOUT undo (sweep will clean up)"
+                );
+            }
+        }
+        // Spawn the timer thread (detach — process exit kills it, which is
+        // fine: startup sweep handles residuals).
+        let pd = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(UNDO_WINDOW_SECS));
+            pd.finalize_by_id(id);
+        });
+        id
+    }
+
+    /// Take-once entry extraction. Used by both `restore_pending_delete`
+    /// (the Undo path) and the timer thread (the finalize path). Whichever
+    /// caller wins the race gets the entry; the loser sees `None` and
+    /// does nothing.
+    pub(crate) fn take_entry(&self, id: u64) -> Option<PendingEntry> {
+        crate::util::lock_mutex(&self.inner, "PendingDeletes::take_entry")
+            .and_then(|mut guard| guard.remove(&id))
+    }
+
+    /// Test-only / internal finalize: take-once remove the entry; if we
+    /// got it, remove the pending files (best-effort), fire the
+    /// `on_finalize` callback if registered, and return `true`. Returns
+    /// `false` when the entry was already consumed by restore (the
+    /// take-once invariant). The unlock-before-IO pattern keeps the lock
+    /// window microseconds; subsequent restores can race through
+    /// `take_entry` returning `None`.
+    pub(crate) fn finalize_by_id(&self, id: u64) -> bool {
+        let Some(entry) = self.take_entry(id) else {
+            return false;
+        };
+        for (_orig, pending) in &entry.pairs {
+            if let Err(e) = std::fs::remove_file(pending) {
+                warn!(
+                    target: "data",
+                    id,
+                    path = %pending.display(),
+                    "pending finalize remove failed (startup sweep will retry): {e}"
+                );
+            }
+        }
+        info!(target: "data", id, files = entry.pairs.len(), "pending finalize");
+        if let Some(cb) = &entry.on_finalize {
+            cb(id);
+        }
+        true
+    }
+
+    /// Test-only entry check (used by `schedule_stores_entry_and_timer_runs_finalize`).
+    #[cfg(test)]
+    pub(crate) fn has_entry(&self, id: u64) -> bool {
+        crate::util::lock_mutex(&self.inner, "PendingDeletes::has_entry")
+            .map(|guard| guard.contains_key(&id))
+            .unwrap_or(false)
+    }
+
+    /// Restore helper used by the command path and tests. Returns
+    /// `Err(VALIDATION)` when the id is unknown (already restored or
+    /// window expired). On success the entry is consumed (take-once).
+    ///
+    /// The report counts RECORDINGS (stems), not files: the frontend renders
+    /// "已撤销删除，恢复 N 条" and the delete side (`SoftDeleteBatch::moved`)
+    /// is stem-counted — mixed units made undoing 1 recording display
+    /// "恢复 2 条" (wav + json). A stem counts restored only when ALL its
+    /// files came back; any per-file failure marks the whole stem failed.
+    pub(crate) fn restore_with_id(&self, id: u64) -> Result<RestoreReport, CommandError> {
+        let Some(entry) = self.take_entry(id) else {
+            return Err(CommandError::validation("撤销机会已过期或不存在"));
+        };
+        let mut all_stems: std::collections::HashSet<&std::ffi::OsStr> =
+            std::collections::HashSet::new();
+        let mut failed_stems: std::collections::HashSet<&std::ffi::OsStr> =
+            std::collections::HashSet::new();
+        for (orig, pending_path) in &entry.pairs {
+            let stem = orig.file_stem().unwrap_or_default();
+            all_stems.insert(stem);
+            match std::fs::rename(pending_path, orig) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Source already gone (e.g. user yanked it manually).
+                    // Iteration 2 reversal (deviation #14): leave it gone —
+                    // we do NOT finalize the rest of the batch. The failed
+                    // pair stays missing; the next startup sweep sees no
+                    // orphan, and successful pairs stay restored.
+                    failed_stems.insert(stem);
+                }
+                Err(_e) => {
+                    failed_stems.insert(stem);
+                }
+            }
+        }
+        let failed = failed_stems.len() as u32;
+        let restored = all_stems.len() as u32 - failed;
+        info!(
+            target: "data",
+            id, restored, failed, "undo restore"
+        );
+        Ok(RestoreReport { restored, failed })
+    }
+}
+
+/// Outcome of a soft-delete batch: fully transitioned stem count, per-file
+/// failures, and the `(orig, pending)` pairs to register for undo.
+pub(crate) struct SoftDeleteOutcome {
+    pub(crate) moved: u32,
+    pub(crate) failed: Vec<FailedDelete>,
+    pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Move WAV+JSON pairs for each stem in `filenames` into `data_saving_path/.dl_pending/`.
+/// Per-stem atomicity: a failed rename
+/// in the middle of a pair is rolled back so the stem ends up either fully
+/// moved or fully not-moved.
+///
+/// **Defense layers (M4):**
+/// 1. `is_valid_stem` per filename (reject path separators, length, format).
+/// 2. `resolve_recording` (canonicalize + starts_with) for orig path.
+/// 3. After `create_dir_all(pending)`, canonicalize pending and assert it
+///    still starts with `base_canonical` — `.dl_pending` swapped for a
+///    junction (mklink /J, no admin) is rejected wholesale.
+pub(crate) fn soft_delete_files(base: &Path, filenames: &[String]) -> SoftDeleteOutcome {
+    let pending = base.join(PENDING_DIR);
+    let base_canon = match base.canonicalize() {
+        Ok(b) => b,
+        Err(e) => {
+            // The command path pre-canonicalizes via resolve_base_existing,
+            // so this is normally unreachable there — but direct callers
+            // (tests, future code) deserve an honest per-file failure rather
+            // than a silent (0 moved, 0 failed) result that reads as success.
+            return SoftDeleteOutcome {
+                moved: 0,
+                failed: vec![FailedDelete {
+                    filename: "<data dir>".to_string(),
+                    error: format!("cannot canonicalize data dir: {e}"),
+                }],
+                pairs: Vec::new(),
+            };
+        }
+    };
+    let mut moved: u32 = 0;
+    let mut failed: Vec<FailedDelete> = Vec::new();
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    for filename in filenames {
+        if !is_valid_stem(filename) {
+            failed.push(FailedDelete {
+                filename: filename.clone(),
+                error: "文件名不合法".to_string(),
+            });
+            continue;
+        }
+        // Create + canonicalize the pending dir once per stem. The
+        // `starts_with(base_canon)` check rejects `.dl_pending` swapped
+        // for a junction (mklink /J). Per-ext canonicalize removed (the
+        // rename is the only file-system call that follows; a concurrent
+        // attacker swapping the dir mid-loop would only move the
+        // already-renamed file into an attacker-chosen target, which
+        // gives no privilege over the source — both sides are user-
+        // owned).
+        if let Err(e) = std::fs::create_dir_all(&pending)
+            .and_then(|_| ensure_inside(&base_canon, &pending))
+            .map(|_| ())
+        {
+            failed.push(FailedDelete {
+                filename: filename.clone(),
+                error: friendly_io_error(&e),
+            });
+            continue;
+        }
+        // Resolve both sidecars once: `resolve_recording` canonicalizes
+        // each child and verifies it stays under `base`; we then re-check
+        // against the canonical base (matters on Windows where canonical
+        // paths use the UNC-prefixed form while the caller passes a plain
+        // path).
+        let files = match resolve_recording(&base_canon, filename) {
+            Ok(f) => f,
+            Err(e) => {
+                failed.push(FailedDelete {
+                    filename: filename.clone(),
+                    error: friendly_delete_error(&CommandError::from(e)),
+                });
+                continue;
+            }
+        };
+        let mut ok = true;
+        let mut pair_moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (ext, orig) in EXTENSIONS
+            .iter()
+            .copied()
+            .zip([files.wav.as_path(), files.json.as_path()])
+        {
+            if !orig.exists() {
+                // Target state already reached (file was already moved or
+                // never existed). Skip without counting - `moved` is the
+                // number of successfully *transitioned* stems, not files.
+                continue;
+            }
+            let dest = sidecar_path(&pending, &files.stem, ext);
+            let move_res = std::fs::rename(orig, &dest);
+            if let Err(e) = move_res {
+                failed.push(FailedDelete {
+                    filename: filename.clone(),
+                    error: friendly_io_error(&e),
+                });
+                // Roll back any files of this pair we already moved.
+                for (o, p) in &pair_moved {
+                    let _ = std::fs::rename(p, o);
+                }
+                ok = false;
+                break;
+            }
+            pair_moved.push((orig.to_path_buf(), dest));
+        }
+        if ok {
+            moved += 1;
+            pairs.extend(pair_moved);
+        }
+    }
+    SoftDeleteOutcome {
+        moved,
+        failed,
+        pairs,
+    }
+}
+
+/// Startup sweep: any files left in `.dl_pending/` are from a crashed or
+/// killed process — the undo window is gone. Per M4, defense layers are:
+///
+/// 1. `data_saving_path` non-empty AND canonicalize OK.
+/// 2. `pending` canonicalize + `starts_with(base)` — reject junction.
+/// 3. Per-entry stem + ext validation — skip ill-named files so a planted
+///    file in `.dl_pending/` cannot trigger arbitrary deletion.
+///
+/// **User-data destruction logging**: every removed file is listed in the
+/// `info!` log so the sweep is fully traceable.
+pub fn sweep_pending_dir(config: &crate::config::schema::AppConfig) {
+    if config.data_saving_path.is_empty() {
+        return;
+    }
+    let base = match Path::new(&config.data_saving_path).canonicalize() {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(target: "data", "sweep aborted: cannot canonicalize data_saving_path: {e}");
+            return;
+        }
+    };
+    let pending = base.join(PENDING_DIR);
+    if !pending.exists() {
+        return;
+    }
+    let pc = match ensure_inside(&base, &pending) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(target: "data", "sweep aborted: pending dir check failed: {e}");
+            return;
+        }
+    };
+    let read_dir = match std::fs::read_dir(&pc) {
+        Ok(rd) => rd,
+        Err(e) => {
+            warn!(target: "data", "sweep aborted: cannot read pending dir: {e}");
+            return;
+        }
+    };
+    let mut removed: Vec<String> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !is_valid_stem(stem) {
+            continue;
+        }
+        if !EXTENSIONS.contains(&ext) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed.push(path.to_string_lossy().into_owned());
+        }
+    }
+    if !removed.is_empty() {
+        info!(
+            target: "data",
+            files = ?removed,
+            count = removed.len(),
+            "pending sweep"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filename validation + path resolution
+// ---------------------------------------------------------------------------
+
+/// Serialize a typed metadata enum field back to its on-disk string form
+/// (language / whisper_model are enums at rest as strings). The helper
+/// deliberately routes through `to_value` + `as_str` to lock the string
+/// shape contract, so a future change to the enum's `Serialize` form
+/// cannot silently alter the IPC payload. A missing field (`None`)
+/// short-circuits as legitimately absent; non-string shapes are logged
+/// (schema drift must be observable, not silent).
+fn enum_field<T: serde::Serialize>(v: &Option<T>) -> Option<String> {
+    let v = v.as_ref()?;
+    let value = serde_json::to_value(v).ok()?;
+    match value.as_str() {
+        Some(s) => Some(s.to_string()),
+        None => {
+            tracing::debug!("recording meta enum field serialized to non-string shape");
+            None
+        }
+    }
+}
+
+/// Canonicalize `candidate` and verify it still lives under `base`.
+/// **Contract: `base` must ALREADY be canonicalized** — on Windows,
+/// canonicalize() yields `\\?\` verbatim prefixes and Path::starts_with
+/// compares by component, so a verbatim child never starts_with a
+/// plain-form base. Rejects directory swaps (junction/symlink) that would
+/// let a resolved path escape the data dir. Single sentinel for the two
+/// former inline variants (soft_delete_files pending check,
+/// sweep_pending_dir). Escapes surface as `io::ErrorKind::Other`; a
+/// missing candidate surfaces as the canonicalize error itself (usually
+/// `NotFound`) so callers can distinguish "not there" from "escaped".
+pub(crate) fn ensure_inside(base: &Path, candidate: &Path) -> Result<PathBuf, std::io::Error> {
+    let canon = candidate.canonicalize()?;
+    if !canon.starts_with(base) {
+        return Err(std::io::Error::other(format!(
+            "{} escapes base (junction?)",
+            candidate.display()
+        )));
+    }
+    Ok(canon)
+}
+
+/// Resolve `data_saving_path` and return the canonicalized base directory.
+/// Returns Ok(None) when path is empty (treated as "feature not configured").
+/// Returns Ok(Some(dir)) when the path exists and is canonicalizable.
+/// Returns Err when canonicalize fails.
+pub(crate) fn resolve_base(path_str: &str) -> Result<Option<PathBuf>, CommandError> {
+    if path_str.is_empty() {
+        return Ok(None);
+    }
+    let raw = PathBuf::from(path_str);
+    if !raw.exists() {
+        return Ok(None);
+    }
+    match raw.canonicalize() {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => Err(CommandError::new(
+            "IO",
+            format!("failed to canonicalize data_saving_path: {e}"),
+        )),
+    }
+}
+
+/// Scan `base`, parse each matching `.json` (silently skipping corrupt ones),
+/// filter by query, sort newest-first by timestamp (stem fallback), and return.
+pub(crate) fn scan_and_collect(
+    base: &Path,
+    query_lower: Option<&str>,
+) -> Result<Vec<RecordingEntry>, CommandError> {
+    let read_dir = match std::fs::read_dir(base) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // Treat as empty directory on NotFound / PermissionDenied.
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return Ok(Vec::new());
+            }
+            return Err(CommandError::new(
+                "IO",
+                format!("failed to read data_saving_path: {e}"),
+            ));
+        }
+    };
+
+    let mut entries: Vec<RecordingEntry> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension() else {
+            continue;
+        };
+        if ext != JSON_EXT {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_stem(stem) {
+            continue;
+        }
+
+        let json_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+
+        // Parse JSON; skip on error (single corrupt file must not break the list).
+        let meta = match crate::data_saving::load_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(filename = stem, error = %e, "skip unreadable recording json");
+                continue;
+            }
+        };
+
+        // Optional text query filter (case-insensitive substring across 3 fields).
+        if let Some(q) = query_lower {
+            let matches = meta
+                .transcription
+                .as_deref()
+                .map(|t| t.to_lowercase().contains(q))
+                .unwrap_or(false)
+                || meta
+                    .llm_corrected
+                    .as_deref()
+                    .map(|t| t.to_lowercase().contains(q))
+                    .unwrap_or(false)
+                || meta
+                    .final_text
+                    .as_deref()
+                    .map(|t| t.to_lowercase().contains(q))
+                    .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+        }
+
+        // WAV size (0 if missing). Do not fail the scan when WAV is unreadable.
+        let wav_path = sidecar_path(base, stem, WAV_EXT);
+        let wav_size = std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
+
+        entries.push(RecordingEntry {
+            filename: stem.to_string(),
+            timestamp: meta.timestamp,
+            language: enum_field(&meta.language),
+            whisper_model: enum_field(&meta.whisper_model),
+            duration_seconds: meta.duration_seconds.map(|d| d as f32),
+            transcription: meta.transcription,
+            llm_corrected: meta.llm_corrected,
+            final_text: meta.final_text,
+            source: meta.source.unwrap_or_else(|| "classic".to_string()),
+            transcription_status: meta.transcription_status,
+            dropped_blocks: meta.dropped_blocks,
+            wav_size,
+            json_size,
+        });
+    }
+
+    // Sort newest first. RFC3339 strings sort lexicographically by time.
+    // For entries without a real timestamp, fall back to filename stem
+    // (which is itself time-ordered at second granularity).
+    entries.sort_by(|a, b| {
+        let ka = a.timestamp.as_deref().unwrap_or(&a.filename);
+        let kb = b.timestamp.as_deref().unwrap_or(&b.filename);
+        kb.cmp(ka)
+    });
+
+    Ok(entries)
+}
+
+/// Translate a raw OS io::Error into a user-friendly Chinese message
+/// for the `FailedDelete.error` field.
+pub(crate) fn friendly_io_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "文件被占用或无权限".to_string(),
+        std::io::ErrorKind::NotFound => "文件不存在".to_string(),
+        std::io::ErrorKind::Other if e.to_string().contains("used by another process") => {
+            "文件被其他程序占用".to_string()
+        }
+        _ => format!("删除失败：{e}"),
+    }
+}
+
+/// Friendly message for non-IO errors during delete (e.g. validation).
+pub(crate) fn friendly_delete_error(e: &CommandError) -> String {
+    match e.code.as_str() {
+        "VALIDATION" => "文件名不合法".to_string(),
+        _ => e.message.clone(),
+    }
+}
+
+impl Clone for RecordingEntry {
+    fn clone(&self) -> Self {
+        Self {
+            filename: self.filename.clone(),
+            timestamp: self.timestamp.clone(),
+            language: self.language.clone(),
+            whisper_model: self.whisper_model.clone(),
+            duration_seconds: self.duration_seconds,
+            transcription: self.transcription.clone(),
+            llm_corrected: self.llm_corrected.clone(),
+            final_text: self.final_text.clone(),
+            source: self.source.clone(),
+            transcription_status: self.transcription_status.clone(),
+            dropped_blocks: self.dropped_blocks,
+            wav_size: self.wav_size,
+            json_size: self.json_size,
+        }
+    }
+}

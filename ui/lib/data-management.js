@@ -380,7 +380,7 @@ export function deleteConfirmMessage(count) {
 
 /**
  * Mirror of the backend `UNDO_WINDOW_SECS` constant in
- * `src-tauri/src/commands/data_management_cmd.rs`. The toast countdown is
+ * `src-tauri/src/recording_store.rs`. The toast countdown is
  * driven by the backend `pending-deletes-finalized` event — this number
  * only flows through the confirm copy. The contract test
  * `__tests__/undo-window-contract.test.js` guards against silent drift

@@ -610,7 +610,7 @@ fn recordings_base_dir(ps: &PipelineState) -> Result<PathBuf, CommandError> {
     if cfg.data_saving_path.trim().is_empty() {
         return Err(CommandError::validation("未设置数据保存路径"));
     }
-    match crate::commands::data_management_cmd::resolve_base(&cfg.data_saving_path)? {
+    match crate::recording_store::resolve_base(&cfg.data_saving_path)? {
         Some(base) => Ok(base),
         None => Err(CommandError::validation("数据保存路径不存在")),
     }

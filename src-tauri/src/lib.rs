@@ -10,6 +10,7 @@ pub mod llm;
 pub mod perf;
 pub mod realtime;
 pub mod recording_name;
+pub mod recording_store;
 pub mod redaction;
 pub mod speech;
 pub mod state;
@@ -125,7 +126,7 @@ pub fn run() {
                 // Sweep residual .dl_pending/ files from a previous crashed
                 // or killed process. The 5s undo window is gone — these are
                 // either successfully-restored (file not present) or stale.
-                commands::data_management_cmd::sweep_pending_dir(&config);
+                recording_store::sweep_pending_dir(&config);
             }
             let _engine = init_and_manage_engine(app.handle(), &config);
             create_overlay_windows(app)?;
@@ -135,7 +136,7 @@ pub fn run() {
             // (P2 user-control workstream). Process-lifetime; the timer
             // threads hold Arc clones.
             app.manage(std::sync::Arc::new(
-                commands::data_management_cmd::PendingDeletes::default(),
+                recording_store::PendingDeletes::default(),
             ));
             // M2-a mistouch scheduling (non-IPC; see record_only_session.rs
             // MISTOUCH_SCHEDULER doc for why this is not an event listener).
@@ -463,7 +464,7 @@ fn make_mistouch_scheduler(
 ) -> commands::record_only_session::MistouchScheduler {
     std::sync::Arc::new(move |stem: &str, dir: &str| {
         let pending = app_h
-            .state::<std::sync::Arc<commands::data_management_cmd::PendingDeletes>>()
+            .state::<std::sync::Arc<recording_store::PendingDeletes>>()
             .inner()
             .clone();
         // Defense-in-depth: the scheduler is process-internal (no IPC
@@ -482,7 +483,7 @@ fn make_mistouch_scheduler(
         let base = std::path::PathBuf::from(dir);
         let filenames = vec![stem.to_string()];
         let app_for_cb = app_h.clone();
-        let outcome = commands::data_management_cmd::soft_delete_files(&base, &filenames);
+        let outcome = recording_store::soft_delete_files(&base, &filenames);
         if outcome.moved == 0 {
             // Known limitation (registered below): the floating copy already
             // said "已自动丢弃" — a failed move leaves an orphan WAV in the

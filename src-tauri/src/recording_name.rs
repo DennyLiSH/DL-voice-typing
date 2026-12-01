@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn test_no_bare_sidecar_path_join_outside_this_module() {
         const PATTERN: &str = "join(format!";
-        let files: [(&str, &str); 5] = [
+        let files: [(&str, &str); 6] = [
             (
                 "commands/data_management_cmd.rs",
                 include_str!("commands/data_management_cmd.rs"),
@@ -419,6 +419,7 @@ mod tests {
                 include_str!("streaming_recorder.rs"),
             ),
             ("data_saving.rs", include_str!("data_saving.rs")),
+            ("recording_store.rs", include_str!("recording_store.rs")),
         ];
         for (name, src) in files {
             let production = crate::tests::scrape::production_region(src);

@@ -1,12 +1,12 @@
-//! Tests for commands::data_management_cmd.
+//! Tests for crate::recording_store.
 //!
 //! Lives in `src/tests/` to keep production source files free of `.unwrap()`.
 
-use crate::commands::data_management_cmd::{
+use crate::config::AppConfig;
+use crate::recording_store::{
     FailedDelete, PendingDeletes, SoftDeleteOutcome, ensure_inside, friendly_delete_error,
     friendly_io_error, resolve_base, scan_and_collect, soft_delete_files, sweep_pending_dir,
 };
-use crate::config::AppConfig;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -625,7 +625,7 @@ fn schedule_stores_entry_and_timer_runs_finalize() {
 /// external target).
 ///
 /// The guard is `ensure_inside` inside `soft_delete_files`
-/// (`src/commands/data_management_cmd.rs:337-346`): the junction target
+/// (`src-tauri/src/recording_store.rs`): the junction target
 /// is canonicalized, and `Path::starts_with(base_canonical)` fails for
 /// any path that resolves outside the base — so the rename is aborted.
 ///
@@ -698,7 +698,8 @@ fn pending_junction_rejected_by_ensure_inside_guard() {
 
 /// Sister test to `pending_junction_rejected_by_ensure_inside_guard`:
 /// covers the `sweep_pending_dir` startup-cleanup path
-/// (`src/commands/data_management_cmd.rs:424-430`). When `.dl_pending`
+/// (`src-tauri/src/recording_store.rs`, `sweep_pending_dir`'s pending-dir
+/// check). When `.dl_pending`
 /// inside `base` is a junction pointing OUTSIDE the base, sweep must
 /// abort (warn + early return) and NOT delete anything from the
 /// attacker-chosen external target.

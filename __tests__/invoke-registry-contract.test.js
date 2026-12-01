@@ -78,16 +78,16 @@ function invokedCommands() {
 const ALLOWED_REGISTERED_BUT_UNINVOKED = new Set([
     // Backend perf history command; perf is exposed via tray tooltip /
     // state, no settings UI surface yet. (perf_cmd.rs:7, registered
-    // lib.rs:166 — never called from ui/.)
+    // lib.rs:176 — never called from ui/.)
     'get_perf_history',
     // Backend data-usage command (MB total for saved recordings); no
-    // frontend consumer wired today. (data_management_cmd.rs:872,
-    // registered lib.rs:171 — never called from ui/.)
+    // frontend consumer wired today. (data_management_cmd.rs:226,
+    // registered lib.rs:181 — never called from ui/.)
     'get_data_usage',
     // Backend open-transcribe-window command; the frontend never invokes
-    // it directly — tray menu (tray.rs:151) and the open-window hotkey
+    // it directly — tray menu (tray.rs:175) and the open-window hotkey
     // (open_window_hotkey.rs:35) open the window themselves.
-    // (transcribe_cmd.rs:66, registered lib.rs:176.)
+    // (transcribe_cmd.rs:70, registered lib.rs:186.)
     'open_transcribe_window',
 ]);
 
