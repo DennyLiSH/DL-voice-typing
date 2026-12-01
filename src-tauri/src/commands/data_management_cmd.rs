@@ -347,7 +347,14 @@ pub async fn read_recording_audio(
 
 /// Resolve base path and require it to exist (returns NOT_FOUND when missing).
 /// Used by commands where an empty result would be misleading (delete, read).
-fn resolve_base_existing(path_str: &str) -> Result<PathBuf, CommandError> {
+///
+/// Sibling of [`crate::recording_store::resolve_base`] — read that doc for
+/// the three-resolver comparison table. The two disagree on the empty and
+/// whitespace-only paths: this resolver rejects an empty path as
+/// `VALIDATION` ("not configured") and a whitespace-only path as
+/// `NOT_FOUND` (it is configured-looking but absent on disk), while
+/// `resolve_base` answers `Ok(None)` for both.
+pub(crate) fn resolve_base_existing(path_str: &str) -> Result<PathBuf, CommandError> {
     if path_str.is_empty() {
         return Err(CommandError::validation(
             "data_saving_path is not configured",

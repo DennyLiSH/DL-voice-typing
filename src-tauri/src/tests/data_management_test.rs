@@ -2,7 +2,9 @@
 //!
 //! Lives in `src/tests/` to keep production source files free of `.unwrap()`.
 
+use crate::commands::data_management_cmd::resolve_base_existing;
 use crate::config::AppConfig;
+use crate::recording_name::resolve_recording;
 use crate::recording_store::{
     FailedDelete, PendingDeletes, SoftDeleteOutcome, ensure_inside, friendly_delete_error,
     friendly_io_error, resolve_base, scan_and_collect, soft_delete_files, sweep_pending_dir,
@@ -783,4 +785,245 @@ fn ensure_inside_accepts_child_and_rejects_escape() {
 
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&other);
+}
+
+// ===========================================================================
+// Base-directory resolver characterization table (Round 7 P6 Task 3)
+// ===========================================================================
+
+/// Expected outcome of `recording_store::resolve_base` for one input cell.
+///
+/// `resolve_base` has no error arm in this table: none of the six cells
+/// reaches its `canonicalize` failure branch (a path that does not exist
+/// short-circuits to `Ok(None)` before canonicalization is attempted).
+#[derive(Debug)]
+enum BaseExpect {
+    /// `Ok(None)` — empty path, or a path that does not exist on disk.
+    None,
+    /// `Ok(Some(canonical_path))`.
+    Some(PathBuf),
+}
+
+/// Expected outcome of `commands::data_management_cmd::resolve_base_existing`
+/// for one input cell.
+#[derive(Debug)]
+enum ExistingExpect {
+    /// `Ok(canonical_path)`.
+    Path(PathBuf),
+    /// `Err { code, message }` — the exact error the caller surfaces.
+    Err {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+/// Characterization table for the base-directory resolvers.
+///
+/// **Footnote — these cells pin the CURRENT behaviour, they do not
+/// endorse it.** The table exists so that a future unification of the
+/// resolvers is a deliberate, reviewed change rather than an unnoticed
+/// drift of an error code or a message.
+///
+/// Two resolvers are in the table:
+///
+/// * `recording_store::resolve_base` — "is there a usable base?" It
+///   answers `Ok(None)` for both "unset" and "absent", so a caller that
+///   renders a list sees one uniform "nothing here" answer.
+/// * `commands::data_management_cmd::resolve_base_existing` — "the caller
+///   needs the directory to exist". It must distinguish "the user never
+///   configured a path" (`VALIDATION`) from "configured but the folder is
+///   gone" (`NOT_FOUND`), because those need different user-facing
+///   messages.
+///
+/// The third resolver, `commands::transcribe_cmd::recordings_base_dir`,
+/// takes a `&PipelineState` and is a thin adapter over `resolve_base`
+/// with its own emptiness rule (`trim().is_empty()`), so its six results
+/// are DERIVED from the `resolve_base` column plus those two guard lines
+/// rather than called here (the adapter is not public to this test
+/// module). Its results are documented in `resolve_base`'s doc comment.
+///
+/// The relative-path cell is a KNOWN GAP, not a blessing: the backend's
+/// `validate` only checks `trim().is_empty()` and the frontend performs
+/// no absolute-path check, so a relative path flows through `exists()` +
+/// `canonicalize()` and lands in a sandbox root that drifts with the
+/// process working directory. Tracked in `_Project/TODO.md`: validate
+/// `is_absolute` when data saving / recording is enabled.
+#[test]
+fn base_dir_resolvers_characterization_table() {
+    // Fixtures: one existing directory, one existing FILE, one path that
+    // does not exist. All under a fresh temp root so the cells never
+    // depend on the repository or on a user-configured data directory.
+    let root = fresh_tempdir();
+    let existing_dir = root.join("existing-dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let existing_file = root.join("existing-file.bin");
+    fs::write(&existing_file, b"x").unwrap();
+    let missing = root.join("no-such-dir");
+    let _ = fs::remove_dir_all(&missing);
+
+    let canon_dir = existing_dir.canonicalize().unwrap();
+    let canon_file = existing_file.canonicalize().unwrap();
+
+    // The whitespace-only cell uses a TAB in the middle on purpose: a
+    // tab is an illegal character in a Windows file name, so no such
+    // entry can ever exist and the cell cannot drift with the process
+    // working directory (a bare "   " could, if a directory of that name
+    // happened to sit next to the CWD).
+    //
+    // The relative-path cell's directory carries the process id for the
+    // same reason: it must not exist under ANY plausible working
+    // directory.
+    let relative = format!("r7-no-such-dir-{}/x", std::process::id());
+
+    /// One row of the table.
+    struct Cell {
+        label: &'static str,
+        input: String,
+        base: BaseExpect,
+        existing: ExistingExpect,
+    }
+
+    let table = vec![
+        Cell {
+            label: "空串",
+            input: String::new(),
+            // `resolve_base` treats "" as "not configured" → Ok(None).
+            base: BaseExpect::None,
+            // `resolve_base_existing` splits "not configured" from
+            // "configured but missing" → the empty path is the former.
+            existing: ExistingExpect::Err {
+                code: "VALIDATION",
+                message: "data_saving_path is not configured",
+            },
+        },
+        Cell {
+            label: "全空白",
+            input: " \t ".to_string(),
+            // `resolve_base` uses `is_empty()`, so whitespace is NOT
+            // "unset" here — it is looked up on disk and simply not found.
+            base: BaseExpect::None,
+            // `resolve_base_existing` uses `is_empty()` too, but its
+            // missing-on-disk branch reports NOT_FOUND: the path looks
+            // configured yet does not exist.
+            existing: ExistingExpect::Err {
+                code: "NOT_FOUND",
+                message: "data_saving_path does not exist on disk",
+            },
+        },
+        Cell {
+            label: "不存在",
+            input: missing.to_string_lossy().into_owned(),
+            base: BaseExpect::None,
+            existing: ExistingExpect::Err {
+                code: "NOT_FOUND",
+                message: "data_saving_path does not exist on disk",
+            },
+        },
+        Cell {
+            label: "存在",
+            input: existing_dir.to_string_lossy().into_owned(),
+            base: BaseExpect::Some(canon_dir.clone()),
+            existing: ExistingExpect::Path(canon_dir.clone()),
+        },
+        Cell {
+            label: "相对路径",
+            input: relative,
+            base: BaseExpect::None,
+            existing: ExistingExpect::Err {
+                code: "NOT_FOUND",
+                message: "data_saving_path does not exist on disk",
+            },
+        },
+        Cell {
+            label: "指向文件",
+            input: existing_file.to_string_lossy().into_owned(),
+            // The path EXISTS, so `resolve_base` canonicalizes it happily
+            // — it does not check that the target is a directory.
+            base: BaseExpect::Some(canon_file.clone()),
+            existing: ExistingExpect::Path(canon_file.clone()),
+        },
+    ];
+
+    for cell in &table {
+        // --- resolve_base -------------------------------------------------
+        let base_actual = resolve_base(&cell.input);
+        match (&cell.base, &base_actual) {
+            (BaseExpect::None, Ok(None)) => {}
+            (BaseExpect::Some(expected), Ok(Some(actual))) => {
+                assert_eq!(
+                    actual, expected,
+                    "cell `{}`: resolve_base returned a different canonical path",
+                    cell.label
+                );
+            }
+            (expected, actual) => panic!(
+                "cell `{}`: resolve_base mismatch — expected {:?}, got {:?}",
+                cell.label, expected, actual
+            ),
+        }
+
+        // --- resolve_base_existing ----------------------------------------
+        let existing_actual = resolve_base_existing(&cell.input);
+        match (&cell.existing, &existing_actual) {
+            (ExistingExpect::Path(expected), Ok(actual)) => {
+                assert_eq!(
+                    actual, expected,
+                    "cell `{}`: resolve_base_existing returned a different canonical path",
+                    cell.label
+                );
+            }
+            (
+                ExistingExpect::Err {
+                    code: expected_code,
+                    message: expected_message,
+                },
+                Err(actual),
+            ) => {
+                assert_eq!(
+                    &actual.code, expected_code,
+                    "cell `{}`: resolve_base_existing error code changed",
+                    cell.label
+                );
+                assert_eq!(
+                    &actual.message, expected_message,
+                    "cell `{}`: resolve_base_existing error message changed",
+                    cell.label
+                );
+            }
+            (expected, actual) => panic!(
+                "cell `{}`: resolve_base_existing mismatch — expected {:?}, got {:?}",
+                cell.label, expected, actual
+            ),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Downstream consequence of the "指向文件" cell: a base directory that
+    // is really a FILE must be REPORTED, not silently degrade into an
+    // empty listing or a usable-looking path.
+    // ---------------------------------------------------------------------
+    let scan = scan_and_collect(&canon_file, None);
+    match scan {
+        Ok(entries) => panic!(
+            "scan_and_collect over a base that is a FILE must error, not return a listing (got {} entries)",
+            entries.len()
+        ),
+        Err(err) => assert_eq!(
+            err.code, "IO",
+            "scan_and_collect over a file base must report an IO error"
+        ),
+    }
+
+    let resolved = resolve_recording(&canon_file, "2026-01-01_00-00-00")
+        .expect("resolve_recording over a file base must not error");
+    assert!(
+        !resolved.wav.exists(),
+        "resolve_recording over a file base must not hand back a usable path"
+    );
+    assert!(
+        !resolved.json.exists(),
+        "resolve_recording over a file base must not hand back a usable path"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

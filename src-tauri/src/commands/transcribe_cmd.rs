@@ -605,6 +605,16 @@ fn inject_error_to_command(e: InjectError) -> CommandError {
 /// compares the canonicalized child (which carries the `\\?\` verbatim
 /// prefix on Windows) with `starts_with(base)` — a raw-string base never
 /// matches, so every existing file would be rejected as "path escapes".
+///
+/// A thin adapter over [`crate::recording_store::resolve_base`] with its
+/// own emptiness rule (`trim().is_empty()`): whitespace-only counts as
+/// unset here, and `None` is re-mapped to a `VALIDATION` error with a
+/// Chinese message. It therefore answers `Err` where `resolve_base`
+/// answers `Ok(None)`. Read `resolve_base`'s doc for the three-resolver
+/// comparison table; its sibling
+/// `commands::data_management_cmd::resolve_base_existing` uses yet
+/// another rule (`is_empty()`, so whitespace-only becomes `NOT_FOUND`).
+/// The three are deliberately not merged.
 fn recordings_base_dir(ps: &PipelineState) -> Result<PathBuf, CommandError> {
     let cfg = ps.config_cache().read_cached();
     if cfg.data_saving_path.trim().is_empty() {

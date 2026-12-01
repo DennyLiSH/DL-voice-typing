@@ -490,6 +490,40 @@ pub(crate) fn ensure_inside(base: &Path, candidate: &Path) -> Result<PathBuf, st
 /// Returns Ok(None) when path is empty (treated as "feature not configured").
 /// Returns Ok(Some(dir)) when the path exists and is canonicalizable.
 /// Returns Err when canonicalize fails.
+///
+/// # The three base-directory resolvers
+///
+/// Three call sites resolve the recordings base directory and they do
+/// **NOT** answer identically — the empty / whitespace-only cases
+/// diverge (measured, pinned by
+/// `tests::data_management_test::base_dir_resolvers_characterization_table`):
+///
+/// | input                | `resolve_base` (here) | `resolve_base_existing` (command file) | `recordings_base_dir` (transcribe window) |
+/// |----------------------|-----------------------|----------------------------------------|--------------------------------------------|
+/// | empty `""`           | `Ok(None)`            | `Err(VALIDATION)` — "not configured"    | `Err(VALIDATION)` — "未设置数据保存路径"     |
+/// | whitespace-only      | `Ok(None)`            | `Err(NOT_FOUND)` — configured-looking   | `Err(VALIDATION)` — "未设置数据保存路径"     |
+/// | missing on disk      | `Ok(None)`            | `Err(NOT_FOUND)`                        | `Err(VALIDATION)` — "数据保存路径不存在"     |
+/// | existing directory   | `Ok(Some(canonical))` | `Ok(canonical)`                         | `Ok(canonical)`                            |
+///
+/// Why the difference: `resolve_base` answers "is there a usable base?"
+/// and treats "unset" and "absent" alike, so a caller that renders an
+/// empty list sees one uniform "nothing here" answer.
+/// `resolve_base_existing` answers "the caller needs the directory to
+/// exist" and must distinguish "the user never configured a path"
+/// (`VALIDATION`) from "configured but the folder is gone"
+/// (`NOT_FOUND`) — those need different user-facing messages.
+/// `recordings_base_dir` is a thin adapter over `resolve_base` with its
+/// own emptiness rule (`trim().is_empty()`), so whitespace-only counts
+/// as unset there, and it re-maps `None` to a `VALIDATION` error with a
+/// Chinese message.
+///
+/// **They are deliberately NOT merged.** The merge rule is "only merge
+/// resolvers that are cell-for-cell identical"; `resolve_base` and
+/// `resolve_base_existing` differ on the empty and whitespace-only
+/// cells, so they stay apart. See
+/// `commands::data_management_cmd::resolve_base_existing` and
+/// `commands::transcribe_cmd::recordings_base_dir` for the
+/// cross-references.
 pub(crate) fn resolve_base(path_str: &str) -> Result<Option<PathBuf>, CommandError> {
     if path_str.is_empty() {
         return Ok(None);
