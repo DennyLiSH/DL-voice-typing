@@ -12,6 +12,7 @@ import {
     SELECT_EXCLUDED,
     specLabel,
 } from '../ui/lib/hotkeys.js';
+import { HOTKEY_SLOTS } from '../ui/lib/settings-schema.js';
 
 const MOD_RS = readFileSync(
     new URL('../src-tauri/src/hotkey/mod.rs', import.meta.url),
@@ -127,5 +128,48 @@ describe('hotkeys FFI contract', () => {
         expect(DEFAULT_RECORD_ONLY_SPEC).toEqual(
             scrapeDefaultSpec('default_record_only_hotkey'),
         );
+    });
+});
+
+// The restart-on-save requirement is a cross-language fact: the backend
+// slot descriptors decide which slots live-swap on save (swaps_on_save)
+// and which need an app restart; the frontend slot descriptors decide
+// the save message. If the two disagree, the UI promises a restart for a
+// slot that already live-swapped (or stays silent for one that did not).
+const DESCRIPTOR =
+    /SlotDescriptor\s*\{\s*kind:\s*SlotKind::\w+,\s*config_field:\s*"([a-z_]+)",\s*hook_label:\s*"[a-z-]+",(?:\s*\/\/[^\n]*)*\s*swaps_on_save:\s*(true|false)/g;
+const DECLARED = /pub\(crate\) const SPEC_SLOTS:\s*\[SlotDescriptor;\s*(\d+)\]/;
+
+function scrapeSlotDescriptors() {
+    return [...MOD_RS.matchAll(DESCRIPTOR)].map((m) => ({
+        configField: m[1],
+        swapsOnSave: m[2] === 'true',
+    }));
+}
+
+describe('hotkey slot restart-on-save contract', () => {
+    it('the frontend restartOnSave slots equal the backend non-swapping slots', () => {
+        // First: the scrape must cover every declared slot. A broken
+        // regex would otherwise yield an empty backend set and a
+        // misleading "sets diverged" failure.
+        const declared = MOD_RS.match(DECLARED);
+        if (!declared) throw new Error('SPEC_SLOTS declaration not found');
+        const descriptors = scrapeSlotDescriptors();
+        expect(
+            descriptors.length,
+            `scraped ${descriptors.length} slot descriptors, SPEC_SLOTS declares ${declared[1]}`,
+        ).toBe(Number(declared[1]));
+
+        const backend = descriptors
+            .filter((d) => !d.swapsOnSave)
+            .map((d) => d.configField)
+            .sort();
+        const frontend = HOTKEY_SLOTS.filter((s) => s.restartOnSave)
+            .map((s) => s.key)
+            .sort();
+        expect(
+            frontend,
+            `restart-on-save slot sets diverged — backend=${JSON.stringify(backend)} frontend=${JSON.stringify(frontend)}`,
+        ).toEqual(backend);
     });
 });

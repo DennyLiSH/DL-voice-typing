@@ -17,9 +17,12 @@ import { sameSpec } from './hotkeys.js';
  * Adding a setting = one entry here + one DOM_DEFS wiring in
  * settings-form.js (sync guarded by __tests__/settings-schema.test.js).
  *
- * Hotkey slot entries may carry an extra `slot: { label, optional }`
- * descriptor — these are the source of HOTKEY_SLOTS (derived below) and
- * `hotkeySpecsOf(config)`. Slot order in this array IS the canonical
+ * Hotkey slot entries may carry an extra `slot: { label, optional,
+ * restartOnSave }` descriptor — these are the source of HOTKEY_SLOTS
+ * (derived below) and `hotkeySpecsOf(config)`. `restartOnSave` marks the
+ * slots whose new spec only applies after an app restart (the backend's
+ * `swaps_on_save === false`); the cross-language contract test pins the
+ * two sets together. Slot order in this array IS the canonical
  * hotkey slot order; do not reorder without updating the
  * __tests__/settings-schema.test.js contract.
  */
@@ -36,7 +39,7 @@ export const SETTINGS_FIELDS = [
     {
         key: 'hotkey',
         equal: sameSpec,
-        slot: { label: '语音输入键', optional: false },
+        slot: { label: '语音输入键', optional: false, restartOnSave: false },
     },
     { key: 'whisper_model' },
     { key: 'llm_enabled' },
@@ -53,17 +56,17 @@ export const SETTINGS_FIELDS = [
     {
         key: 'record_only_hotkey',
         equal: sameSpec,
-        slot: { label: '录音快捷键', optional: false },
+        slot: { label: '录音快捷键', optional: false, restartOnSave: true },
     },
     {
         key: 'open_settings_hotkey',
         equal: sameSpec,
-        slot: { label: '打开设置', optional: true },
+        slot: { label: '打开设置', optional: true, restartOnSave: false },
     },
     {
         key: 'open_transcribe_hotkey',
         equal: sameSpec,
-        slot: { label: '打开转录窗', optional: true },
+        slot: { label: '打开转录窗', optional: true, restartOnSave: false },
     },
 ];
 
@@ -80,6 +83,7 @@ export const HOTKEY_SLOTS = SETTINGS_FIELDS.filter((f) => f.slot).map((f) => ({
     prefix: f.key.replaceAll('_', '-'),
     label: f.slot.label,
     optional: f.slot.optional,
+    restartOnSave: f.slot.restartOnSave,
 }));
 
 /**

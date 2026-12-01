@@ -637,7 +637,13 @@ export async function saveSettings() {
     saveBtn.classList.add('saving');
     saveInFlight = true;
 
-    const prevRecordOnly = loadedConfig?.record_only_hotkey;
+    // The slots whose new spec only applies after an app restart are
+    // derived from the schema descriptors (the backend's swaps_on_save ===
+    // false set, pinned by __tests__/hotkeys-contract.test.js). Snapshot
+    // their old specs before the save so the message can name every slot
+    // that changed.
+    const restartSlots = HOTKEY_SLOTS.filter((s) => s.restartOnSave);
+    const prevRestartSpecs = restartSlots.map((s) => loadedConfig?.[s.key]);
     try {
         await call('save_settings', { config });
         // Baseline normalization (M3-a fix): the CLEAR sentinel must never
@@ -660,9 +666,13 @@ export async function saveSettings() {
         // M6-a: only the record-only slot still needs a restart — primary and
         // the optional open-* slots are live-re-registered on save. Old wording
         // ("新热键重启应用后生效") fired for any primary change, which was
-        // stale after live re-registration landed.
-        if (!sameSpec(config.record_only_hotkey, prevRecordOnly)) {
-            saveMsg = '✓ 已保存（录音快捷键重启应用后生效）';
+        // stale after live re-registration landed. The slot set comes from the
+        // schema descriptors, so the message follows the slot list.
+        const changedRestartLabels = restartSlots
+            .filter((s, i) => !sameSpec(config[s.key], prevRestartSpecs[i]))
+            .map((s) => s.label);
+        if (changedRestartLabels.length > 0) {
+            saveMsg = `✓ 已保存（${changedRestartLabels.join('、')}重启应用后生效）`;
         }
         if (!(await syncAutostart())) {
             saveMsg = '⚠ 已保存，开机自启同步失败';
