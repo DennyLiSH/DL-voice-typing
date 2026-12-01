@@ -120,3 +120,39 @@ fn test_emitter_trait_object_dispatch() {
     let raw = emitter_ref as *const dyn EventEmitter;
     let _ = raw; // Pointer is valid — trait object dispatch succeeded.
 }
+
+/// The `on_event` hook must be re-entrant: a hook that calls `emit` again
+/// from inside the callback must not deadlock on the `on_event` lock.
+/// Watchdog form: the emit sequence runs on a worker thread; the main
+/// thread panics after 5s instead of hanging the whole test harness.
+#[test]
+fn mock_emitter_hook_may_reenter_emit() {
+    let emitter = Arc::new(MockEmitter::new());
+    {
+        let hooked = emitter.clone();
+        emitter.set_on_event(Arc::new(move |event: &str| {
+            // Guard: without this, the hook re-emits its own event forever.
+            if event != "inner" {
+                hooked.emit("inner", serde_json::Value::Null);
+            }
+        }));
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let worker = emitter.clone();
+    std::thread::spawn(move || {
+        worker.emit("outer", serde_json::Value::Null);
+        let _ = tx.send(());
+    });
+
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+    {
+        panic!("deadlock regression: MockEmitter hook re-entered emit while holding the lock");
+    }
+
+    let events = emitter.take_events();
+    assert_eq!(events.len(), 2, "expected outer + inner, got {events:?}");
+    assert_eq!(events[0].0, "outer");
+    assert_eq!(events[1].0, "inner");
+}

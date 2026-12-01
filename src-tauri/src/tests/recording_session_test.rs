@@ -897,7 +897,7 @@ async fn cancel_after_llm_drops_result_no_injection_no_review() {
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
-        rig.emitter.set_on_event(Box::new(move |event: &str| {
+        rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "transcription-complete" {
                 esc_cancel(&ps);
             }
@@ -955,7 +955,7 @@ async fn cancel_before_delivery_skips_both_review_and_inject() {
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
-        rig.emitter.set_on_event(Box::new(move |event: &str| {
+        rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
                 esc_cancel(&ps);
             }
@@ -1023,7 +1023,7 @@ async fn cancel_during_fast_path_skips_injection() {
     rig.session.ps_ref().set_cancel_token(cancel.clone());
     {
         let ps = rig.session.ps_ref().clone();
-        rig.emitter.set_on_event(Box::new(move |event: &str| {
+        rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
                 esc_cancel(&ps);
             }
@@ -1122,7 +1122,7 @@ async fn cancel_gate_leaves_restarted_session_intact_classic() {
     {
         let ps = ps.clone();
         let sm = sm.clone();
-        rig.emitter.set_on_event(Box::new(move |event: &str| {
+        rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
                 esc_then_repress(&ps, &sm);
             }
@@ -1182,7 +1182,7 @@ async fn cancel_gate_leaves_restarted_session_intact_fast_path() {
     {
         let ps = ps.clone();
         let sm = sm.clone();
-        rig.emitter.set_on_event(Box::new(move |event: &str| {
+        rig.emitter.set_on_event(Arc::new(move |event: &str| {
             if event == "llm-refining" {
                 esc_then_repress(&ps, &sm);
             }

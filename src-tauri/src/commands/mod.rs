@@ -114,7 +114,7 @@ impl EventEmitter for TauriEventEmitter {
     }
 }
 
-type EventHook = Box<dyn Fn(&str) + Send + Sync>;
+type EventHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Mock event emitter for testing. Records all emitted events.
 pub struct MockEmitter {
@@ -165,12 +165,13 @@ impl EventEmitter for MockEmitter {
         if let Some(mut guard) = crate::util::lock_mutex(&self.events, "MockEmitter::emit") {
             guard.push((event.to_string(), payload));
         }
-        // Fired while holding the on_event lock (a DIFFERENT lock than
-        // `events`, so the callback may call take_events without
-        // deadlocking). Callbacks must not re-enter set_on_event.
-        if let Some(guard) = crate::util::lock_mutex(&self.on_event, "MockEmitter::emit_on_event")
-            && let Some(cb) = guard.as_ref()
-        {
+        // The hook is cloned out and invoked WITHOUT holding the on_event
+        // lock (the guard is dropped when the and_then closure returns),
+        // so the callback may safely re-enter emit — or call take_events
+        // — without deadlocking.
+        let hook = crate::util::lock_mutex(&self.on_event, "MockEmitter::emit_on_event")
+            .and_then(|guard| guard.clone());
+        if let Some(cb) = hook {
             cb(event);
         }
     }
