@@ -86,8 +86,8 @@ const ALLOWED_REGISTERED_BUT_UNINVOKED = new Set([
     'get_data_usage',
     // Backend open-transcribe-window command; the frontend never invokes
     // it directly — tray menu (tray.rs:175) and the open-window hotkey
-    // (open_window_hotkey.rs:35) open the window themselves.
-    // (transcribe_cmd.rs:70, registered lib.rs:186.)
+    // (lib.rs:588) open the window themselves.
+    // (transcribe_cmd.rs:71, registered lib.rs:186.)
     'open_transcribe_window',
 ]);
 
